@@ -24,13 +24,14 @@ const TITLE: &str = r#"  __      ____ _ _ __ _ __ ___ _ __
 /// `NO_COLOR` is unset.
 fn print_banner() {
     let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let (magenta, cyan, dim, reset) = if color {
-        ("\x1b[35m", "\x1b[1;36m", "\x1b[2m", "\x1b[0m")
+    let (bunny_c, cyan, dim, reset) = if color {
+        // Bold bright yellow -- pops against a dark terminal next to the cyan title.
+        ("\x1b[1;93m", "\x1b[1;36m", "\x1b[2m", "\x1b[0m")
     } else {
         ("", "", "", "")
     };
     println!();
-    println!("{magenta}{BUNNY}{reset}");
+    println!("{bunny_c}{BUNNY}{reset}");
     println!("{cyan}{TITLE}{reset}");
     println!();
     println!(
