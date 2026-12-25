@@ -72,3 +72,7 @@ cargo clippy --all-targets -- -D warnings
 
 対象環境: Kali Linux、zsh、X11。`fzf`(`find-command` / `create-server` の
 ファイル選択)と `xclip`(クリップボード)が必要です。
+
+## ライセンス
+
+Apache License 2.0。[LICENSE](LICENSE) と [NOTICE](NOTICE) を参照。

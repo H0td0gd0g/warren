@@ -3,7 +3,7 @@ name = "warren"
 version = "0.1.0"
 edition = "2021"
 description = "Terminal environment manager for pentesters (OSCP labs and authorized engagements)"
-license = "MIT"
+license = "Apache-2.0"
 
 [[bin]]
 name = "warren"

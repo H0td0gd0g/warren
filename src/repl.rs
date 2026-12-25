@@ -7,15 +7,44 @@ use crate::cli::Cli;
 use crate::config;
 use anyhow::Result;
 use clap::Parser;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
-const BANNER: &str = r#"warren -- terminal environment manager for pentesters
-type 'help' for commands, 'exit' to quit."#;
+// The warren (rabbit burrow) mascot.
+const BUNNY: &str = r#"       (\(\
+       ( -.-)
+      o_(")(")"#;
+
+// figlet "standard" font.
+const TITLE: &str = r#"  __      ____ _ _ __ _ __ ___ _ __
+  \ \ /\ / / _` | '__| '__/ _ \ '_ \
+   \ V  V / (_| | |  | | |  __/ | | |
+    \_/\_/ \__,_|_|  |_|  \___|_| |_|"#;
+
+/// Print the startup banner, coloured only when writing to a real terminal and
+/// `NO_COLOR` is unset.
+fn print_banner() {
+    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let (magenta, cyan, dim, reset) = if color {
+        ("\x1b[35m", "\x1b[1;36m", "\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+    println!();
+    println!("{magenta}{BUNNY}{reset}");
+    println!("{cyan}{TITLE}{reset}");
+    println!();
+    println!(
+        "{dim}  a cozy burrow for your pentest terminals  ·  v{}{reset}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("{dim}  type 'help' for commands, 'exit' to quit{reset}");
+    println!();
+}
 
 pub fn run() -> Result<()> {
     config::ensure_layout()?;
     crate::zdotdir::ensure()?;
-    println!("{BANNER}");
+    print_banner();
 
     let mut app = App::new(true);
     let stdin = io::stdin();
