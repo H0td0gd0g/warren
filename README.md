@@ -63,6 +63,7 @@ warren lab/dc01 as svc_sql > export lab.json       # 秘密値は含めない
 ```
 projects : create project <n>   use project <n>   list projects   remove project <n>
            export [path]        import <path>                 # 現在のプロジェクト ⇔ JSON
+           shellenv [project]                                 # eval 用の export 行を出力
 hosts    : create host <n>      use host <n>      list hosts    remove host <n>
 options  : set [global|project] <KEY> [= value]   unset [global|project] <KEY>   show
 accounts : create account <n>   add password|hash <acct> [v]   add ticket <acct> <ccache>
@@ -79,6 +80,22 @@ children : create child [name]  list children     remove child <n>
 - `create server` は LHOST 限定・指定ディレクトリ外は配信せず、選んだファイルの
   wget/curl/iwr/certutil を生成して xclip でコピー。
 - コマンド集は `~/.config/warren/commands.toml`(手編集可)。
+
+## tmux / 既存シェルで使う
+
+tmux は「サーバ起動時の環境」を新ペインに配るため、**warren より先に起動していた
+tmux サーバで開いた生のシェルには warren の環境が入りません**(tmux の仕様)。使い方:
+
+- tmux 内で warren を起動し `create child` する → 新しい tmux ウィンドウにランチャー経由で
+  env を注入するので、サーバの新旧に関係なく確実に反映されます(推奨)。
+- 既に開いている任意のシェル(別の tmux ペインなど)に流し込みたいときは:
+
+  ```bash
+  eval "$(warren shellenv)"          # 現在のプロジェクトの env をその場に読み込む
+  eval "$(warren shellenv Puppet)"   # プロジェクト名を指定も可
+  ```
+
+  (スナップショット時点の値。再実行で最新化。ライブ反映は warren の子シェルのみ)
 
 ## JSON エクスポート/インポート
 

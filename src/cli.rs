@@ -59,6 +59,10 @@ pub enum Cmd {
     Export { path: Option<String> },
     /// Import a project from JSON
     Import { path: String },
+
+    /// Print `export` lines for a project's env, for any shell:
+    /// `eval "$(warren shellenv)"` (defaults to the current project)
+    Shellenv { project: Option<String> },
 }
 
 #[derive(Subcommand, Debug)]

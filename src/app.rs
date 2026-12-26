@@ -39,7 +39,26 @@ impl App {
             Cmd::Search { word, print } => self.search(word.as_deref(), print),
             Cmd::Export { path } => self.export(path.as_deref()),
             Cmd::Import { path } => self.import(&path),
+            Cmd::Shellenv { project } => self.shellenv(project.as_deref()),
         }
+    }
+
+    /// Print `export KEY=value` lines for a project's effective env, so any
+    /// shell (e.g. a pre-existing tmux pane that never inherited warren's env)
+    /// can load it with `eval "$(warren shellenv)"`.
+    fn shellenv(&mut self, project: Option<&str>) -> Result<()> {
+        let s = config::load_state()?;
+        let proj = match project {
+            Some(p) => p.to_string(),
+            None => Self::current_project_name(&s)?,
+        };
+        if !s.projects.contains_key(&proj) {
+            bail!("no such project '{proj}'");
+        }
+        for (k, v) in &envgen::compute_desired(&s, &proj) {
+            println!("export {}={}", k, crate::quote::sq(v));
+        }
+        Ok(())
     }
 
     // ---- create ---------------------------------------------------------
