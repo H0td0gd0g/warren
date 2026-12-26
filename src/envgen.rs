@@ -141,7 +141,7 @@ pub fn regenerate(state: &mut State, project: &str) -> Result<()> {
     let path = paths::project_env_file(project)?;
     config::atomic_write(&path, text.as_bytes())
         .with_context(|| format!("writing snapshot for {project}"))?;
-    update_current_link(state)?;
+    update_current_env(state)?;
     Ok(())
 }
 
@@ -151,27 +151,49 @@ pub fn regenerate_all(state: &mut State) -> Result<()> {
     for p in names {
         regenerate(state, &p)?;
     }
-    update_current_link(state)?;
+    update_current_env(state)?;
     Ok(())
 }
 
-/// Point `current.env.zsh` at the current project's snapshot (a relative
-/// symlink inside the run dir), so the `warren hook zsh` hook in any shell
-/// tracks the active project. Removed when there is no current project.
-pub fn update_current_link(state: &State) -> Result<()> {
-    let link = paths::current_env_file()?;
-    let _ = std::fs::remove_file(&link);
-    if let Some(cur) = &state.current_project {
-        if state.projects.contains_key(cur) {
-            let target = paths::project_env_file(cur)?;
-            if let Some(fname) = target.file_name() {
-                if target.exists() {
-                    std::os::unix::fs::symlink(fname, &link)
-                        .context("linking current.env.zsh")?;
-                }
-            }
+/// Rewrite `current.env.zsh`, the file the `warren hook zsh` hook sources in any
+/// shell so it tracks whichever project is current. Unlike a per-project
+/// snapshot, it `unset`s the *union* of every key warren manages across all
+/// projects and the global scope before exporting the current project's set, so
+/// switching projects never leaks a previous project's vars (DOMAIN, RUSER,
+/// PASS, ...) into a shell. With no current project it exports the global scope.
+pub fn update_current_env(state: &State) -> Result<()> {
+    let path = paths::current_env_file()?;
+
+    // Every key warren manages anywhere -- so stale ones get unset on switch.
+    let mut union: std::collections::BTreeSet<String> = state.global_env.keys().cloned().collect();
+    for p in state.projects.values() {
+        for k in &p.managed_keys {
+            union.insert(k.clone());
         }
     }
+
+    let desired = match &state.current_project {
+        Some(cur) if state.projects.contains_key(cur) => compute_desired(state, cur),
+        _ => {
+            // No current project: just the global scope (+ derived realm/LHOST).
+            let mut m: BTreeMap<String, String> = state.global_env.clone().into_iter().collect();
+            if !m.contains_key("realm") {
+                if let Some(d) = m.get("DOMAIN") {
+                    let r = d.to_uppercase();
+                    m.insert("realm".into(), r);
+                }
+            }
+            if !m.contains_key("LHOST") {
+                if let Ok(Some(ip)) = crate::lhost::detect() {
+                    m.insert("LHOST".into(), ip.to_string());
+                }
+            }
+            m
+        }
+    };
+
+    let text = render_snapshot("(current)", &desired, &union);
+    config::atomic_write(&path, text.as_bytes()).context("writing current.env.zsh")?;
     Ok(())
 }
 

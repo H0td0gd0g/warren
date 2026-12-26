@@ -72,7 +72,7 @@ impl App {
         }
         // Make sure the pointer exists so the first shell has something to read.
         let s = config::load_state()?;
-        envgen::update_current_link(&s)?;
+        envgen::update_current_env(&s)?;
         let cur = paths::current_env_file()?;
         let path = cur.to_string_lossy();
         print!(
@@ -365,6 +365,9 @@ fi
             s.children.remove(k);
         }
         envgen::remove_snapshot(name)?;
+        // Rewrite the live-hook env file so a removed current project's vars are
+        // unset in shells using `warren hook zsh`, not left stale.
+        envgen::update_current_env(&s)?;
         config::save_state(&s)?;
         println!("removed project '{name}'");
         Ok(())
