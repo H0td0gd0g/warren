@@ -1,6 +1,6 @@
 # warren
 
-![warren banner](docs/banner.svg)
+<img src="docs/banner.png" alt="warren banner" width="760">
 
 ペンテスター向けのターミナル環境マネージャ。プロジェクト単位で環境変数・認証情報・
 対象ホストをまとめ、子ターミナルへ自動反映します。OSCP などのラボと、許可を得た
