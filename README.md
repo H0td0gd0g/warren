@@ -1,78 +1,93 @@
 # warren
 
-ペンテスター向けのターミナル環境マネージャ。OSCP などのラボと、許可を得た
-ペネトレーションテストでの利用を想定しています。環境変数・認証情報・対象ホスト
-をプロジェクト単位でまとめ、子ターミナルに自動反映し、よく使うコマンドと
-HTTP 配信を手早く呼び出します。
+![warren banner](docs/banner.svg)
+
+ペンテスター向けのターミナル環境マネージャ。プロジェクト単位で環境変数・認証情報・
+対象ホストをまとめ、子ターミナルへ自動反映します。OSCP などのラボと、許可を得た
+ペネトレーションテスト向け。対象環境: Kali Linux / zsh / X11。
+
+## インストール
+
+```bash
+git clone https://github.com/H0td0gd0g/warren
+cd warren
+cargo install --path .        # ~/.cargo/bin/warren に入る
+```
+
+依存: `zsh`、`fzf`(コマンド/ファイル選択)、`xclip`(クリップボード)。
+
+```bash
+sudo apt install fzf xclip
+```
 
 ## 使い方
 
+- `warren` … 親 REPL を起動。設定はここで行う。
+- `create-child` … 別ウィンドウの子ターミナルを開く(親の設定を環境変数で継承。
+  親側の変更は起動中の子にも次プロンプトで反映。削除した変数は unset)。
+- `warren <cmd> …` … 子や通常シェルからも同じ設定を操作できる。
+- REPL 内で `help`、`exit` で終了。
+
+コマンドは「動詞-名詞」。動詞は `create` / `use` / `add` / `list` / `remove` / `find`。
+
+### プロジェクト・環境変数
 ```
-warren              # 親 REPL を起動
-warren <cmd> ...    # 子シェルや通常シェルからワンショット実行(同じ設定を共有)
+create-project <name>      use-project <name>      list-project    remove-project <name>
+add-env <KEY> [VALUE]      list-env                remove-env <KEY>
+```
+`VALUE` 省略で非表示入力。`list-env` は秘密値をマスク。`PATH`/`HOME`/`USER` 等は上書き不可。
+
+### 認証情報  → `use-account` で `RUSER` `PASS` `HASH` `KRB5CCNAME` を反映
+```
+create-account <name>      add-password <name> [v]   add-hash <name> [v]
+add-ticket <name> <ccache> list-account              remove-account <name>   use-account <name>
+```
+パスワード/ハッシュ/チケットは秘密値(非表示入力・マスク・履歴保持)。
+
+### ホスト  → `use-host` で `RHOST`(DC なら `DOMAIN` `DC` `realm` も)を反映
+```
+create-host <fqdn> [--dc --domain <d>]   list-host   remove-host <fqdn>   use-host <fqdn>
+```
+`--domain` は `--dc` 付きのみ。`realm` はドメイン名を大文字化。
+
+### リスト(スプレー/総当り)  → `-U`/`-P` 用のパスを返す
+```
+create-list <name> --kind user|pass      add-item <list> <v>      list-list   remove-list <name>
 ```
 
-コマンドは「動詞-名詞」。動詞は `add` / `create` / `list` / `remove` / `use` /
-`find` のみ。REPL で `help` を実行すると一覧が出ます。
-
-### 基本の流れ
-
+### コマンド集(`~/.config/warren/commands.toml`、手編集可)
 ```
-create-project lab        # プロジェクト作成(最初の1つは自動で選択)
-add-env RHOST 10.10.10.5  # 値を省略すると非表示入力
-create-child              # いまのプロジェクトを引き継いだ子 zsh に入る
-                          # 抜けると親 REPL に戻る
+add-command --name <n> --tool <t> --template '<cmd>'     find-command [word]     remove-command <n>
 ```
+`find-command` は fzf で選択。子シェルでは **Ctrl-o** でプロンプトに挿入(自動実行せず、`$RHOST` 等は変数名のまま)。
 
-- `create-account` / `add-password` / `add-hash` / `add-ticket` / `use-account`
-  — `use-account` で `RUSER` / `PASS` / `HASH` / `KRB5CCNAME` を反映。
-- `create-host <fqdn> [--dc --domain <d>]` / `use-host` — `RHOST` を設定。
-  `--dc` なら `DOMAIN` / `DC` / `realm`(ドメイン名を大文字化)も出力。
-  `--domain` は `--dc` 付きホストにだけ許可。
-- `create-list --kind user|pass` / `add-item` — ファイルに書き出し、
-  nmap 等に `-U` / `-P` で渡せるパスを返す。
-- `find-command [word]` — fzf でコマンドを選ぶ。子シェルでは `Ctrl-o` で
-  選んだコマンドをプロンプトに挿入(自動実行せず、`$RHOST` 等は変数名のまま)。
-- `create-server [dir]` — 空きポートで LHOST のみにバックグラウンド配信し、
-  選んだファイルの wget / curl / iwr / certutil を生成して xclip でコピー。
+### HTTP サーバ(ペイロード配信)
+```
+create-server [dir]        list-server        remove-server <id>
+```
+LHOST(tun0)限定・指定ディレクトリ外は配信しない。選んだファイルの
+wget/curl/iwr/certutil を生成して xclip でコピー。
 
-## 設計上のポイント
-
-- **子シェル**: tmux や別端末を使わず、現在のターミナルで zsh を直接 spawn
-  する。spawn 処理は `ChildSpawner` trait で抽象化(将来 tmux 等を追加可能)。
-- **ライブ反映**: 親の変更はプロジェクトごとのスナップショット
-  (`~/.config/warren/run/`)に書かれ、専用 `ZDOTDIR` の `precmd` フックが
-  mtime を見て次プロンプトで再読込する。削除した変数は `unset`。ユーザーの
-  `~/.zshrc` は変更せず、そのまま読み込む。
-- **プロジェクト固定**: 子は生成時のプロジェクトに固定。親が `use-project` で
-  切り替えても既存の子の変数は変わらない。
-- **LHOST**: 保存せず `tun0` から毎回取得。無ければインターフェースを選ぶ。
-- **システム変数の保護**: `PATH` / `HOME` / `USER` などは上書きを拒否。
-  ユーザー名には `RUSER` を使う。
-- **Kerberos**: warren は設定・DC 時刻同期を行わない。別途の `krb-setup` が
-  warren の出す `DOMAIN` / `DC` / `realm` / `KRB5CCNAME` を読んで実施する前提。
+### 子ターミナル
+```
+create-child [name]        list-child         remove-child <name>
+```
 
 ## 安全性
 
-- 設定は `~/.config/warren/`(ディレクトリ 700、ファイル 600)。
-- パスワード・ハッシュ・チケットは秘密値扱い。`list-*` では伏せ、非表示入力で
-  受け取り、REPL 履歴には残さない。
-- シェルに渡す値は必ず単一引用符でクォート(空白・引用符・`$`・日本語も安全)。
-- 設定ファイルは flock で排他し、一時ファイルからの rename で原子的に書き込む。
-- コマンド集(`commands.toml`)は手で編集できる TOML。nmap / ffuf / gobuster /
-  nxc / evil-winrm / ligolo-ng の初期データ付き。
+設定は `~/.config/warren/`(dir 700 / file 600)。秘密値は引数・ログ・REPL 履歴に残さず、
+シェルへ渡す値は常にクォート(空白・引用符・`$`・日本語も安全)。設定は flock で排他し
+一時ファイルからの rename で原子的に書き込む。Kerberos 設定・DC 時刻同期は warren では
+行わず、別の `krb-setup` が `DOMAIN` / `DC` / `realm` / `KRB5CCNAME` を読んで実施する前提。
 
 ## ビルド・テスト
 
-```
+```bash
 cargo build --release
-cargo test        # 空白/引用符/$/日本語が子に正しく渡ることも検証
+cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-対象環境: Kali Linux、zsh、X11。`fzf`(`find-command` / `create-server` の
-ファイル選択)と `xclip`(クリップボード)が必要です。
-
 ## ライセンス
 
-Apache License 2.0。[LICENSE](LICENSE) と [NOTICE](NOTICE) を参照。
+Apache License 2.0 — [LICENSE](LICENSE) / [NOTICE](NOTICE)

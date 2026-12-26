@@ -4,7 +4,7 @@ use crate::cli::{Cmd, KindArg};
 use crate::config::{self, Lock};
 use crate::model::*;
 use crate::server::{self, ServerRegistry};
-use crate::spawn::{ChildSpawner, CurrentTerminalSpawner, SpawnCtx};
+use crate::spawn::{ChildSpawner, CurrentTerminalSpawner, SpawnCtx, SpawnOutcome, TerminalWindowSpawner};
 use crate::{envgen, paths, secret, zdotdir};
 use anyhow::{bail, Context, Result};
 use std::io::Write;
@@ -705,18 +705,35 @@ impl App {
         };
 
         zdotdir::ensure()?;
-        let spawner = CurrentTerminalSpawner;
-        println!(
-            "entering child '{child_name}' (project '{project}', {} backend); type 'exit' to return",
-            spawner.kind()
-        );
         let ctx = SpawnCtx {
             name: child_name.clone(),
-            project,
+            project: project.clone(),
             env_file,
         };
-        let status = spawner.spawn(&ctx)?;
-        println!("returned to warren (child '{child_name}' exited: {status})");
+
+        // Prefer a separate terminal window; fall back to the current terminal
+        // when there is no X/Wayland display or no emulator (e.g. over SSH).
+        match TerminalWindowSpawner::detect() {
+            Some(spawner) => {
+                println!(
+                    "opening child '{child_name}' (project '{project}') in a new {} window [{}]",
+                    spawner.emulator(),
+                    spawner.kind()
+                );
+                spawner.spawn(&ctx)?;
+                println!("the child is now its own terminal; this warren REPL stays usable");
+            }
+            None => {
+                let spawner = CurrentTerminalSpawner;
+                println!(
+                    "no terminal emulator/display found; running child '{child_name}' here [{}] (type 'exit' to return)",
+                    spawner.kind()
+                );
+                if let SpawnOutcome::Returned(status) = spawner.spawn(&ctx)? {
+                    println!("returned to warren (child '{child_name}' exited: {status})");
+                }
+            }
+        }
         Ok(())
     }
 
