@@ -1,79 +1,57 @@
 //! Command handlers shared by the one-shot CLI and the REPL.
 
-use crate::cli::{Cmd, KindArg};
+use crate::cli::{AddCmd, Cmd, CreateCmd, KindArg, ListCmd, RemoveCmd, Scope, UseCmd};
 use crate::config::{self, Lock};
 use crate::model::*;
 use crate::server::{self, ServerRegistry};
 use crate::spawn::{ChildSpawner, CurrentTerminalSpawner, SpawnCtx, SpawnOutcome, TerminalWindowSpawner};
-use crate::{envgen, paths, secret, zdotdir};
+use crate::{envgen, export, paths, secret, zdotdir};
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 
-/// Keys whose values are masked in `list-env`.
+/// Keys whose values are masked in `show`.
 const SECRET_KEYS: &[&str] = &["PASS", "HASH"];
 
 pub struct App {
     pub servers: ServerRegistry,
-    /// True when running inside the REPL (servers persist, children spawn).
     pub in_repl: bool,
 }
 
 impl App {
     pub fn new(in_repl: bool) -> Self {
-        App {
-            servers: ServerRegistry::default(),
-            in_repl,
-        }
+        App { servers: ServerRegistry::default(), in_repl }
     }
 
     pub fn run(&mut self, cmd: Cmd) -> Result<()> {
         match cmd {
-            Cmd::CreateProject { name } => self.create_project(&name),
-            Cmd::UseProject { name } => self.use_project(&name),
-            Cmd::ListProject => self.list_project(),
-            Cmd::RemoveProject { name } => self.remove_project(&name),
-
-            Cmd::AddEnv { key, value } => self.add_env(&key, value),
-            Cmd::ListEnv => self.list_env(),
-            Cmd::RemoveEnv { key } => self.remove_env(&key),
-
-            Cmd::CreateAccount { name } => self.create_account(&name),
-            Cmd::AddPassword { name, value } => self.add_secret(&name, value, SecretKind::Password),
-            Cmd::AddHash { name, value } => self.add_secret(&name, value, SecretKind::Hash),
-            Cmd::AddTicket { name, ccache } => self.add_ticket(&name, &ccache),
-            Cmd::ListAccount => self.list_account(),
-            Cmd::RemoveAccount { name } => self.remove_account(&name),
-            Cmd::UseAccount { name } => self.use_account(&name),
-
-            Cmd::CreateList { name, kind } => self.create_list(&name, kind),
-            Cmd::AddItem { list, value } => self.add_item(&list, &value),
-            Cmd::ListList => self.list_list(),
-            Cmd::RemoveList { name } => self.remove_list(&name),
-
-            Cmd::CreateHost { fqdn, dc, domain } => self.create_host(&fqdn, dc, domain),
-            Cmd::ListHost => self.list_host(),
-            Cmd::RemoveHost { fqdn } => self.remove_host(&fqdn),
-            Cmd::UseHost { fqdn } => self.use_host(&fqdn),
-
-            Cmd::AddCommand { name, tool, template, note } => {
-                self.add_command(&name, &tool, &template, &note)
-            }
-            Cmd::FindCommand { word, print } => self.find_command(word.as_deref(), print),
-            Cmd::RemoveCommand { name } => self.remove_command(&name),
-
-            Cmd::CreateServer { dir } => self.create_server(dir.as_deref()),
-            Cmd::ListServer => self.list_server(),
-            Cmd::RemoveServer { id } => self.remove_server(id),
-
-            Cmd::CreateChild { name } => self.create_child(name),
-            Cmd::ListChild => self.list_child(),
-            Cmd::RemoveChild { name } => self.remove_child(&name),
+            Cmd::Create(c) => self.create(c),
+            Cmd::Use(c) => self.use_(c),
+            Cmd::List(c) => self.list(c),
+            Cmd::Remove(c) => self.remove(c),
+            Cmd::Add(c) => self.add(c),
+            Cmd::Set { rest } => self.set(&rest),
+            Cmd::Unset { rest } => self.unset(&rest),
+            Cmd::Show => self.show(),
+            Cmd::Search { word, print } => self.search(word.as_deref(), print),
+            Cmd::Export { path } => self.export(path.as_deref()),
+            Cmd::Import { path } => self.import(&path),
         }
     }
 
-    // ---- projects -------------------------------------------------------
+    // ---- create ---------------------------------------------------------
+
+    fn create(&mut self, c: CreateCmd) -> Result<()> {
+        match c {
+            CreateCmd::Project { name } => self.create_project(&name),
+            CreateCmd::Host { name } => self.create_host(&name),
+            CreateCmd::Account { name } => self.create_account(&name),
+            CreateCmd::List { name, kind } => self.create_list(&name, kind),
+            CreateCmd::Server { dir } => self.create_server(dir.as_deref()),
+            CreateCmd::Child { name } => self.create_child(name),
+        }
+    }
 
     fn create_project(&mut self, name: &str) -> Result<()> {
         let _lock = Lock::acquire()?;
@@ -82,17 +60,86 @@ impl App {
             bail!("project '{name}' already exists");
         }
         s.projects.insert(name.to_string(), Project::default());
-        let auto_select = s.current_project.is_none();
-        if auto_select {
-            s.current_project = Some(name.to_string());
-        }
+        s.current_project = Some(name.to_string());
         envgen::regenerate(&mut s, name)?;
         config::save_state(&s)?;
-        println!("created project '{name}'");
-        if auto_select {
-            println!("selected '{name}' as the current project");
-        }
+        println!("created project '{name}' and selected it");
         Ok(())
+    }
+
+    fn create_host(&mut self, name: &str) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            if p.hosts.contains_key(name) {
+                bail!("host '{name}' already exists in project '{proj}'");
+            }
+            p.hosts.insert(name.to_string(), Host::default());
+            p.current_host = Some(name.to_string());
+        }
+        envgen::regenerate(&mut s, &proj)?;
+        config::save_state(&s)?;
+        println!("created host '{name}' and set it as the current target");
+        println!("set its address with:  set RHOST <ip-or-fqdn>");
+        Ok(())
+    }
+
+    fn create_account(&mut self, name: &str) -> Result<()> {
+        let pw = secret::prompt_hidden("initial password (blank to skip): ")?;
+        let hash = secret::prompt_hidden("initial NTLM hash (blank to skip): ")?;
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
+        let p = s.projects.get_mut(&proj).expect("exists");
+        if p.accounts.contains_key(name) {
+            bail!("account '{name}' already exists in project '{proj}'");
+        }
+        let mut acc = Account::default();
+        if !pw.is_empty() {
+            acc.passwords.push(pw);
+        }
+        if !hash.is_empty() {
+            acc.hashes.push(hash);
+        }
+        p.accounts.insert(name.to_string(), acc);
+        config::save_state(&s)?;
+        println!("created account '{name}' (use it with:  use account {name})");
+        Ok(())
+    }
+
+    fn create_list(&mut self, name: &str, kind: KindArg) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
+        let stored: ListKindStored = match kind {
+            KindArg::User => ListKind::User,
+            KindArg::Pass => ListKind::Pass,
+        }
+        .into();
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            if p.lists.contains_key(name) {
+                bail!("list '{name}' already exists in project '{proj}'");
+            }
+            p.lists.insert(name.to_string(), ListDef { kind: stored, items: Vec::new() });
+        }
+        write_list_file(&s, &proj, name)?;
+        config::save_state(&s)?;
+        let path = paths::list_file(&proj, name)?;
+        println!("created {} list '{name}' -> {}", stored.label(), path.display());
+        Ok(())
+    }
+
+    // ---- use ------------------------------------------------------------
+
+    fn use_(&mut self, c: UseCmd) -> Result<()> {
+        match c {
+            UseCmd::Project { name } => self.use_project(&name),
+            UseCmd::Host { name } => self.use_host(&name),
+            UseCmd::Account { name } => self.use_account(&name),
+        }
     }
 
     fn use_project(&mut self, name: &str) -> Result<()> {
@@ -104,27 +151,137 @@ impl App {
         s.current_project = Some(name.to_string());
         envgen::regenerate(&mut s, name)?;
         config::save_state(&s)?;
-        println!("current project is now '{name}'");
-        println!("(already-running children keep their own pinned project)");
+        println!("now in: {}", context_line(&s));
         Ok(())
     }
 
-    fn list_project(&mut self) -> Result<()> {
+    fn use_host(&mut self, name: &str) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            if !p.hosts.contains_key(name) {
+                bail!("no such host '{name}' in project '{proj}'");
+            }
+            p.current_host = Some(name.to_string());
+        }
+        envgen::regenerate(&mut s, &proj)?;
+        config::save_state(&s)?;
+        println!("now in: {}", context_line(&s));
+        Ok(())
+    }
+
+    fn use_account(&mut self, name: &str) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            if !p.accounts.contains_key(name) {
+                bail!("no such account '{name}' in project '{proj}'");
+            }
+            p.current_account = Some(name.to_string());
+        }
+        envgen::regenerate(&mut s, &proj)?;
+        config::save_state(&s)?;
+        println!("now in: {}  (RUSER/PASS/HASH/KRB5CCNAME set)", context_line(&s));
+        Ok(())
+    }
+
+    // ---- list -----------------------------------------------------------
+
+    fn list(&mut self, c: ListCmd) -> Result<()> {
         let _lock = Lock::acquire()?;
         let s = config::load_state()?;
-        if s.projects.is_empty() {
-            println!("(no projects; create one with: create-project <name>)");
-            return Ok(());
-        }
-        for name in s.projects.keys() {
-            let marker = if Some(name) == s.current_project.as_ref() {
-                "*"
-            } else {
-                " "
-            };
-            println!("{marker} {name}");
+        match c {
+            ListCmd::Projects => {
+                if s.projects.is_empty() {
+                    println!("(no projects)");
+                }
+                for name in s.projects.keys() {
+                    let m = if Some(name) == s.current_project.as_ref() { "*" } else { " " };
+                    println!("{m} {name}");
+                }
+            }
+            ListCmd::Hosts => {
+                let p = Self::current_project(&s)?;
+                if p.hosts.is_empty() {
+                    println!("(no hosts in this project)");
+                }
+                for (name, h) in &p.hosts {
+                    let m = if Some(name) == p.current_host.as_ref() { "*" } else { " " };
+                    let rhost = h.vars.get("RHOST").map(|v| v.as_str()).unwrap_or("-");
+                    println!("{m} {name}  RHOST={rhost}");
+                }
+            }
+            ListCmd::Accounts => {
+                let p = Self::current_project(&s)?;
+                if p.accounts.is_empty() {
+                    println!("(no accounts in this project)");
+                }
+                for (name, a) in &p.accounts {
+                    let m = if Some(name) == p.current_account.as_ref() { "*" } else { " " };
+                    println!(
+                        "{m} {name}  password:{} hash:{} ticket:{}",
+                        yn(!a.passwords.is_empty()),
+                        yn(!a.hashes.is_empty()),
+                        a.ticket.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            ListCmd::Lists => {
+                let p = Self::current_project(&s)?;
+                if p.lists.is_empty() {
+                    println!("(no lists in this project)");
+                }
+                let proj = s.current_project.clone().unwrap();
+                for (name, def) in &p.lists {
+                    let path = paths::list_file(&proj, name)?;
+                    println!(
+                        "{name} [{}] {} items  {}  -> {}",
+                        def.kind.label(),
+                        def.items.len(),
+                        def.kind.flag(),
+                        path.display()
+                    );
+                }
+            }
+            ListCmd::Servers => {
+                if !self.in_repl {
+                    println!("(servers run inside the warren REPL)");
+                } else if self.servers.servers.is_empty() {
+                    println!("(no running servers)");
+                } else {
+                    for h in &self.servers.servers {
+                        println!("{}  http://{}  {}", h.id, h.addr, h.root.display());
+                    }
+                }
+            }
+            ListCmd::Children => {
+                if s.children.is_empty() {
+                    println!("(no children)");
+                }
+                for (name, ch) in &s.children {
+                    println!("{name}  (project '{}')", ch.project);
+                }
+            }
         }
         Ok(())
+    }
+
+    // ---- remove ---------------------------------------------------------
+
+    fn remove(&mut self, c: RemoveCmd) -> Result<()> {
+        match c {
+            RemoveCmd::Project { name } => self.remove_project(&name),
+            RemoveCmd::Host { name } => self.remove_host(&name),
+            RemoveCmd::Account { name } => self.remove_account(&name),
+            RemoveCmd::List { name } => self.remove_list(&name),
+            RemoveCmd::Server { id } => self.remove_server(id),
+            RemoveCmd::Child { name } => self.remove_child(&name),
+            RemoveCmd::Command { name } => self.remove_command(&name),
+        }
     }
 
     fn remove_project(&mut self, name: &str) -> Result<()> {
@@ -148,109 +305,106 @@ impl App {
         envgen::remove_snapshot(name)?;
         config::save_state(&s)?;
         println!("removed project '{name}'");
-        if !orphaned.is_empty() {
-            println!("also removed child records pinned to it: {}", orphaned.join(", "));
-        }
         Ok(())
     }
 
-    // ---- env ------------------------------------------------------------
-
-    fn current_project_name(s: &State) -> Result<String> {
-        s.current_project
-            .clone()
-            .context("no current project; run: create-project <name> / use-project <name>")
-    }
-
-    fn add_env(&mut self, key: &str, value: Option<String>) -> Result<()> {
-        if !envgen::valid_key(key) {
-            bail!("'{key}' is not a valid variable name");
-        }
-        if envgen::is_reserved(key) {
-            bail!("'{key}' is a system variable and may not be overridden (use RUSER for the target username)");
-        }
-        // Hidden entry when the value is omitted.
-        let val = match value {
-            Some(v) => v,
-            None => secret::prompt_hidden(&format!("value for {key}: "))?,
-        };
+    fn remove_host(&mut self, name: &str) -> Result<()> {
         let _lock = Lock::acquire()?;
         let mut s = config::load_state()?;
         let proj = Self::current_project_name(&s)?;
-        s.projects
-            .get_mut(&proj)
-            .expect("current project exists")
-            .env
-            .insert(key.to_string(), val);
-        envgen::regenerate(&mut s, &proj)?;
-        config::save_state(&s)?;
-        println!("set {key} in project '{proj}'");
-        Ok(())
-    }
-
-    fn list_env(&mut self) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let s = config::load_state()?;
-        let proj = Self::current_project_name(&s)?;
-        let desired = envgen::compute_desired(&s, &proj);
-        if desired.is_empty() {
-            println!("(project '{proj}' exports nothing yet)");
-            return Ok(());
-        }
-        println!("effective environment for project '{proj}' (what children receive):");
-        for (k, v) in &desired {
-            let shown = if SECRET_KEYS.contains(&k.as_str()) {
-                secret::mask(v)
-            } else {
-                v.clone()
-            };
-            println!("  {k}={shown}");
-        }
-        Ok(())
-    }
-
-    fn remove_env(&mut self, key: &str) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        let proj = Self::current_project_name(&s)?;
-        let removed = s
-            .projects
-            .get_mut(&proj)
-            .expect("current project exists")
-            .env
-            .remove(key)
-            .is_some();
-        if !removed {
-            bail!("'{key}' is not set in project '{proj}'");
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            if p.hosts.remove(name).is_none() {
+                bail!("no such host '{name}'");
+            }
+            if p.current_host.as_deref() == Some(name) {
+                p.current_host = None;
+            }
         }
         envgen::regenerate(&mut s, &proj)?;
         config::save_state(&s)?;
-        println!("removed {key} from project '{proj}' (unset in its children on the next prompt)");
+        println!("removed host '{name}'");
         Ok(())
     }
 
-    // ---- accounts -------------------------------------------------------
-
-    fn create_account(&mut self, name: &str) -> Result<()> {
-        // Collect secrets before taking the lock (interactive prompts).
-        let pw = secret::prompt_hidden("initial password (blank to skip): ")?;
-        let hash = secret::prompt_hidden("initial NTLM hash (blank to skip): ")?;
+    fn remove_account(&mut self, name: &str) -> Result<()> {
         let _lock = Lock::acquire()?;
         let mut s = config::load_state()?;
-        if s.accounts.contains_key(name) {
-            bail!("account '{name}' already exists");
+        let proj = Self::current_project_name(&s)?;
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            if p.accounts.remove(name).is_none() {
+                bail!("no such account '{name}'");
+            }
+            if p.current_account.as_deref() == Some(name) {
+                p.current_account = None;
+            }
         }
-        let mut acc = Account::default();
-        if !pw.is_empty() {
-            acc.passwords.push(pw);
-        }
-        if !hash.is_empty() {
-            acc.hashes.push(hash);
-        }
-        s.accounts.insert(name.to_string(), acc);
+        envgen::regenerate(&mut s, &proj)?;
         config::save_state(&s)?;
-        println!("created account '{name}'");
+        println!("removed account '{name}'");
         Ok(())
+    }
+
+    fn remove_list(&mut self, name: &str) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            if p.lists.remove(name).is_none() {
+                bail!("no such list '{name}'");
+            }
+        }
+        let _ = std::fs::remove_file(paths::list_file(&proj, name)?);
+        config::save_state(&s)?;
+        println!("removed list '{name}'");
+        Ok(())
+    }
+
+    fn remove_server(&mut self, id: u32) -> Result<()> {
+        if self.servers.remove(id) {
+            println!("stopped server {id}");
+            Ok(())
+        } else {
+            bail!("no running server with id {id}")
+        }
+    }
+
+    fn remove_child(&mut self, name: &str) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        if s.children.remove(name).is_none() {
+            bail!("no such child '{name}'");
+        }
+        config::save_state(&s)?;
+        println!("removed child record '{name}'");
+        Ok(())
+    }
+
+    fn remove_command(&mut self, name: &str) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut book = config::load_commands()?;
+        let before = book.commands.len();
+        book.commands.retain(|c| c.name != name);
+        if book.commands.len() == before {
+            bail!("no such command '{name}'");
+        }
+        config::save_commands(&book)?;
+        println!("removed command '{name}'");
+        Ok(())
+    }
+
+    // ---- add ------------------------------------------------------------
+
+    fn add(&mut self, c: AddCmd) -> Result<()> {
+        match c {
+            AddCmd::Password { account, value } => self.add_secret(&account, value, SecretKind::Password),
+            AddCmd::Hash { account, value } => self.add_secret(&account, value, SecretKind::Hash),
+            AddCmd::Ticket { account, ccache } => self.add_ticket(&account, &ccache),
+            AddCmd::Item { list, value } => self.add_item(&list, &value),
+            AddCmd::Command { name, tool, template, note } => self.add_command(&name, &tool, &template, &note),
+        }
     }
 
     fn add_secret(&mut self, name: &str, value: Option<String>, kind: SecretKind) -> Result<()> {
@@ -264,17 +418,19 @@ impl App {
         }
         let _lock = Lock::acquire()?;
         let mut s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
         {
-            let acc = s
+            let p = s.projects.get_mut(&proj).expect("exists");
+            let acc = p
                 .accounts
                 .get_mut(name)
-                .with_context(|| format!("no such account '{name}' (create-account first)"))?;
+                .with_context(|| format!("no such account '{name}' (create account first)"))?;
             match kind {
                 SecretKind::Password => acc.passwords.push(val),
                 SecretKind::Hash => acc.hashes.push(val),
             }
         }
-        regenerate_for_account(&mut s, name)?;
+        envgen::regenerate(&mut s, &proj)?;
         config::save_state(&s)?;
         println!("added {label} to account '{name}' (kept as history)");
         Ok(())
@@ -291,11 +447,15 @@ impl App {
             .unwrap_or_else(|_| ccache.to_string());
         let _lock = Lock::acquire()?;
         let mut s = config::load_state()?;
-        s.accounts
-            .get_mut(name)
-            .with_context(|| format!("no such account '{name}'"))?
-            .ticket = Some(abs.clone());
-        regenerate_for_account(&mut s, name)?;
+        let proj = Self::current_project_name(&s)?;
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            p.accounts
+                .get_mut(name)
+                .with_context(|| format!("no such account '{name}'"))?
+                .ticket = Some(abs.clone());
+        }
+        envgen::regenerate(&mut s, &proj)?;
         config::save_state(&s)?;
         println!("linked ticket {abs} to account '{name}'");
         if let Some(exp) = ticket_expiry(&abs) {
@@ -304,242 +464,23 @@ impl App {
         Ok(())
     }
 
-    fn list_account(&mut self) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let s = config::load_state()?;
-        if s.accounts.is_empty() {
-            println!("(no accounts)");
-            return Ok(());
-        }
-        for (name, acc) in &s.accounts {
-            println!("{name}:");
-            match acc.passwords.last() {
-                Some(p) => println!("  password: {} [{} in history]", secret::mask(p), acc.passwords.len()),
-                None => println!("  password: -"),
-            }
-            match acc.hashes.last() {
-                Some(h) => println!("  hash:     {} [{} in history]", secret::mask(h), acc.hashes.len()),
-                None => println!("  hash:     -"),
-            }
-            match &acc.ticket {
-                Some(t) => {
-                    print!("  ticket:   {t}");
-                    if let Some(exp) = ticket_expiry(t) {
-                        print!("  (expires {exp})");
-                    }
-                    println!();
-                }
-                None => println!("  ticket:   -"),
-            }
-        }
-        Ok(())
-    }
-
-    fn remove_account(&mut self, name: &str) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if s.accounts.remove(name).is_none() {
-            bail!("no such account '{name}'");
-        }
-        let affected: Vec<String> = s
-            .projects
-            .iter()
-            .filter(|(_, p)| p.active_account.as_deref() == Some(name))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for p in &affected {
-            if let Some(proj) = s.projects.get_mut(p) {
-                proj.active_account = None;
-            }
-            envgen::regenerate(&mut s, p)?;
-        }
-        config::save_state(&s)?;
-        println!("removed account '{name}'");
-        Ok(())
-    }
-
-    fn use_account(&mut self, name: &str) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if !s.accounts.contains_key(name) {
-            bail!("no such account '{name}'");
-        }
-        let proj = Self::current_project_name(&s)?;
-        s.projects.get_mut(&proj).expect("exists").active_account = Some(name.to_string());
-        envgen::regenerate(&mut s, &proj)?;
-        config::save_state(&s)?;
-        println!("project '{proj}' now uses account '{name}' (RUSER/PASS/HASH/KRB5CCNAME)");
-        Ok(())
-    }
-
-    // ---- lists ----------------------------------------------------------
-
-    fn create_list(&mut self, name: &str, kind: KindArg) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if s.lists.contains_key(name) {
-            bail!("list '{name}' already exists");
-        }
-        let stored: ListKindStored = match kind {
-            KindArg::User => ListKind::User,
-            KindArg::Pass => ListKind::Pass,
-        }
-        .into();
-        s.lists.insert(
-            name.to_string(),
-            ListDef {
-                kind: stored,
-                items: Vec::new(),
-            },
-        );
-        write_list_file(&s, name)?;
-        config::save_state(&s)?;
-        let path = paths::list_file(name)?;
-        println!("created {} list '{name}' -> {}", s.lists[name].kind.label(), path.display());
-        Ok(())
-    }
-
     fn add_item(&mut self, list: &str, value: &str) -> Result<()> {
         let _lock = Lock::acquire()?;
         let mut s = config::load_state()?;
-        s.lists
-            .get_mut(list)
-            .with_context(|| format!("no such list '{list}'"))?
-            .items
-            .push(value.to_string());
-        write_list_file(&s, list)?;
-        config::save_state(&s)?;
-        let path = paths::list_file(list)?;
-        println!("added to list '{list}' -> {}", path.display());
-        Ok(())
-    }
-
-    fn list_list(&mut self) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let s = config::load_state()?;
-        if s.lists.is_empty() {
-            println!("(no lists)");
-            return Ok(());
-        }
-        for (name, def) in &s.lists {
-            let path = paths::list_file(name)?;
-            println!(
-                "{name} [{}] {} items  flag {}  -> {}",
-                def.kind.label(),
-                def.items.len(),
-                def.kind.flag(),
-                path.display()
-            );
-        }
-        Ok(())
-    }
-
-    fn remove_list(&mut self, name: &str) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if s.lists.remove(name).is_none() {
-            bail!("no such list '{name}'");
-        }
-        let path = paths::list_file(name)?;
-        let _ = std::fs::remove_file(&path);
-        config::save_state(&s)?;
-        println!("removed list '{name}'");
-        Ok(())
-    }
-
-    // ---- hosts ----------------------------------------------------------
-
-    fn create_host(&mut self, fqdn: &str, dc: bool, domain: Option<String>) -> Result<()> {
-        if domain.is_some() && !dc {
-            bail!("--domain is only allowed together with --dc");
-        }
-        if dc && domain.is_none() {
-            bail!("a --dc host needs --domain <name>");
-        }
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if s.hosts.contains_key(fqdn) {
-            bail!("host '{fqdn}' already exists");
-        }
-        s.hosts.insert(
-            fqdn.to_string(),
-            Host {
-                fqdn: fqdn.to_string(),
-                dc,
-                domain: domain.clone(),
-            },
-        );
-        config::save_state(&s)?;
-        if let Some(d) = &domain {
-            println!("created DC host '{fqdn}' (domain {d}, realm {})", d.to_uppercase());
-        } else {
-            println!("created host '{fqdn}'");
-        }
-        Ok(())
-    }
-
-    fn list_host(&mut self) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let s = config::load_state()?;
-        if s.hosts.is_empty() {
-            println!("(no hosts)");
-            return Ok(());
-        }
-        for (fqdn, h) in &s.hosts {
-            if h.dc {
-                let d = h.domain.as_deref().unwrap_or("");
-                println!("{fqdn}  [DC]  domain={d}  realm={}", d.to_uppercase());
-            } else {
-                println!("{fqdn}");
-            }
-        }
-        Ok(())
-    }
-
-    fn remove_host(&mut self, fqdn: &str) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if s.hosts.remove(fqdn).is_none() {
-            bail!("no such host '{fqdn}'");
-        }
-        let affected: Vec<String> = s
-            .projects
-            .iter()
-            .filter(|(_, p)| p.active_host.as_deref() == Some(fqdn))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for p in &affected {
-            if let Some(proj) = s.projects.get_mut(p) {
-                proj.active_host = None;
-            }
-            envgen::regenerate(&mut s, p)?;
-        }
-        config::save_state(&s)?;
-        println!("removed host '{fqdn}'");
-        Ok(())
-    }
-
-    fn use_host(&mut self, fqdn: &str) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if !s.hosts.contains_key(fqdn) {
-            bail!("no such host '{fqdn}'");
-        }
         let proj = Self::current_project_name(&s)?;
-        let is_dc = s.hosts[fqdn].dc;
-        s.projects.get_mut(&proj).expect("exists").active_host = Some(fqdn.to_string());
-        envgen::regenerate(&mut s, &proj)?;
-        config::save_state(&s)?;
-        if is_dc {
-            println!("project '{proj}' now targets '{fqdn}' (RHOST, DOMAIN, DC, realm)");
-            println!("hint: krb-setup can read DOMAIN / DC / realm / KRB5CCNAME to finish Kerberos setup");
-        } else {
-            println!("project '{proj}' now targets '{fqdn}' (RHOST)");
+        {
+            let p = s.projects.get_mut(&proj).expect("exists");
+            p.lists
+                .get_mut(list)
+                .with_context(|| format!("no such list '{list}'"))?
+                .items
+                .push(value.to_string());
         }
+        write_list_file(&s, &proj, list)?;
+        config::save_state(&s)?;
+        println!("added to list '{list}' -> {}", paths::list_file(&proj, list)?.display());
         Ok(())
     }
-
-    // ---- command book ---------------------------------------------------
 
     fn add_command(&mut self, name: &str, tool: &str, template: &str, note: &str) -> Result<()> {
         let _lock = Lock::acquire()?;
@@ -558,7 +499,153 @@ impl App {
         Ok(())
     }
 
-    fn find_command(&mut self, word: Option<&str>, print: bool) -> Result<()> {
+    // ---- set / unset ----------------------------------------------------
+
+    fn set(&mut self, rest: &[String]) -> Result<()> {
+        let (scope, key, mut tail) = parse_scope_key(rest, "set")?;
+        if !envgen::valid_key(&key) {
+            bail!("'{key}' is not a valid variable name");
+        }
+        if envgen::is_reserved(&key) {
+            bail!("'{key}' is a system variable and may not be set (use RUSER for the target username)");
+        }
+        // Optional leading '=' then the value; hidden input when omitted.
+        if tail.first().map(|t| t == "=").unwrap_or(false) {
+            tail.remove(0);
+        }
+        let value = if tail.is_empty() {
+            secret::prompt_hidden(&format!("value for {key}: "))?
+        } else {
+            tail.join(" ")
+        };
+
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        match scope {
+            Scope::Global => {
+                s.global_env.insert(key.clone(), value);
+                envgen::regenerate_all(&mut s)?;
+                config::save_state(&s)?;
+                println!("set global {key}");
+            }
+            Scope::Project => {
+                let proj = Self::current_project_name(&s)?;
+                s.projects.get_mut(&proj).expect("exists").env.insert(key.clone(), value);
+                envgen::regenerate(&mut s, &proj)?;
+                config::save_state(&s)?;
+                println!("set {key} for project '{proj}'");
+            }
+            Scope::Host => {
+                let proj = Self::current_project_name(&s)?;
+                let host = Self::current_host_name(&s, &proj)?;
+                s.projects
+                    .get_mut(&proj)
+                    .expect("exists")
+                    .hosts
+                    .get_mut(&host)
+                    .expect("exists")
+                    .vars
+                    .insert(key.clone(), value);
+                envgen::regenerate(&mut s, &proj)?;
+                config::save_state(&s)?;
+                println!("set {key} on host '{host}'");
+            }
+        }
+        Ok(())
+    }
+
+    fn unset(&mut self, rest: &[String]) -> Result<()> {
+        let (scope, key, _tail) = parse_scope_key(rest, "unset")?;
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let removed = match scope {
+            Scope::Global => {
+                let r = s.global_env.remove(&key).is_some();
+                if r {
+                    envgen::regenerate_all(&mut s)?;
+                }
+                r
+            }
+            Scope::Project => {
+                let proj = Self::current_project_name(&s)?;
+                let r = s.projects.get_mut(&proj).expect("exists").env.remove(&key).is_some();
+                if r {
+                    envgen::regenerate(&mut s, &proj)?;
+                }
+                r
+            }
+            Scope::Host => {
+                let proj = Self::current_project_name(&s)?;
+                let host = Self::current_host_name(&s, &proj)?;
+                let r = s
+                    .projects
+                    .get_mut(&proj)
+                    .expect("exists")
+                    .hosts
+                    .get_mut(&host)
+                    .expect("exists")
+                    .vars
+                    .remove(&key)
+                    .is_some();
+                if r {
+                    envgen::regenerate(&mut s, &proj)?;
+                }
+                r
+            }
+        };
+        if !removed {
+            bail!("'{key}' was not set in that scope");
+        }
+        config::save_state(&s)?;
+        println!("unset {key} (removed from its children on the next prompt)");
+        Ok(())
+    }
+
+    // ---- show -----------------------------------------------------------
+
+    fn show(&mut self) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let s = config::load_state()?;
+        let Some(proj_name) = s.current_project.clone() else {
+            println!("(no current project; create one with:  create project <name>)");
+            return Ok(());
+        };
+        let p = s.projects.get(&proj_name).expect("exists");
+        let desired = envgen::compute_desired(&s, &proj_name);
+
+        println!("project : {proj_name}");
+        match &p.current_host {
+            Some(h) => {
+                let rhost = desired.get("RHOST").map(|v| v.as_str()).unwrap_or("-");
+                println!("target  : {h}     RHOST={rhost}");
+            }
+            None => println!("target  : (none)   set one with:  create host <name>"),
+        }
+        match &p.current_account {
+            Some(a) => {
+                let acc = p.accounts.get(a);
+                let (pw, hs, tk) = acc
+                    .map(|x| (!x.passwords.is_empty(), !x.hashes.is_empty(), x.ticket.is_some()))
+                    .unwrap_or((false, false, false));
+                println!("user    : {a}   [password:{} hash:{} ticket:{}]", yn(pw), yn(hs), yn(tk));
+            }
+            None => println!("user    : (none)   set one with:  use account <name>"),
+        }
+
+        println!("-- effective environment (what children receive) --");
+        if desired.is_empty() {
+            println!("  (nothing set yet)");
+        }
+        for (k, v) in &desired {
+            let shown = if SECRET_KEYS.contains(&k.as_str()) { secret::mask(v) } else { v.clone() };
+            println!("  {k}={shown}");
+        }
+        Ok(())
+    }
+
+    // ---- search (command book) -----------------------------------------
+
+    fn search(&mut self, word: Option<&str>, print: bool) -> Result<()> {
         let book = config::load_commands()?;
         if book.commands.is_empty() {
             if !print {
@@ -566,15 +653,13 @@ impl App {
             }
             return Ok(());
         }
-        // Display lines: name <tab> tool <tab> template. fzf returns the line.
         let lines: Vec<String> = book
             .commands
             .iter()
             .map(|c| format!("{}\t{}\t{}", c.name, c.tool, c.template))
             .collect();
-        let selected = fzf_pick(&lines, word)?;
-        let Some(line) = selected else {
-            return Ok(()); // user cancelled
+        let Some(line) = fzf_pick(&lines, word)? else {
+            return Ok(());
         };
         let name = line.split('\t').next().unwrap_or("");
         let entry = book
@@ -582,32 +667,40 @@ impl App {
             .iter()
             .find(|c| c.name == name)
             .context("selection did not match a command")?;
-
         if print {
-            // Raw template only, variables left literal, for the zle widget.
             print!("{}", entry.template);
             std::io::stdout().flush().ok();
         } else {
             println!("{}", entry.template);
-            if let Err(e) = server::clipboard_copy(&entry.template) {
-                eprintln!("(not copied to clipboard: {e})");
-            } else {
-                println!("(copied to clipboard)");
+            match server::clipboard_copy(&entry.template) {
+                Ok(()) => println!("(copied to clipboard)"),
+                Err(e) => eprintln!("(not copied: {e})"),
             }
         }
         Ok(())
     }
 
-    fn remove_command(&mut self, name: &str) -> Result<()> {
+    // ---- export / import ------------------------------------------------
+
+    fn export(&mut self, path: Option<&str>) -> Result<()> {
         let _lock = Lock::acquire()?;
-        let mut book = config::load_commands()?;
-        let before = book.commands.len();
-        book.commands.retain(|c| c.name != name);
-        if book.commands.len() == before {
-            bail!("no such command '{name}'");
-        }
-        config::save_commands(&book)?;
-        println!("removed command '{name}'");
+        let s = config::load_state()?;
+        let proj = Self::current_project_name(&s)?;
+        let default = format!("{proj}.warren.json");
+        let path = path.unwrap_or(&default);
+        export::export_project(&s, &proj, std::path::Path::new(path))?;
+        println!("exported project '{proj}' to {path} (no passwords/hashes included)");
+        Ok(())
+    }
+
+    fn import(&mut self, path: &str) -> Result<()> {
+        let _lock = Lock::acquire()?;
+        let mut s = config::load_state()?;
+        let name = export::import_project(&mut s, std::path::Path::new(path))?;
+        envgen::regenerate(&mut s, &name)?;
+        config::save_state(&s)?;
+        println!("imported project '{name}' and selected it");
+        println!("re-add credentials with:  add password/hash <account>");
         Ok(())
     }
 
@@ -621,7 +714,6 @@ impl App {
         let root = handle.root.clone();
         println!("serving {} on http://{}  (LHOST only)", root.display(), addr);
 
-        // Offer to build a download command for a chosen file.
         if let Some(file) = pick_file(&root)? {
             let cmds = server::download_commands(addr, &file);
             println!("download commands for {file}:");
@@ -639,11 +731,9 @@ impl App {
 
         if self.in_repl {
             let id = self.servers.add(handle);
-            println!("server id {id} is running in the background (remove-server {id} to stop)");
+            println!("server id {id} running in the background (remove server {id} to stop)");
             Ok(())
         } else {
-            // Keep the handle (and thus the serving thread) alive and block
-            // until the user interrupts with Ctrl-C, which ends the process.
             let _keep_alive = handle;
             println!("serving in the foreground; press Ctrl-C to stop");
             loop {
@@ -652,52 +742,19 @@ impl App {
         }
     }
 
-    fn list_server(&mut self) -> Result<()> {
-        if !self.in_repl {
-            println!("(servers run inside the warren REPL; start one there with create-server)");
-            return Ok(());
-        }
-        if self.servers.servers.is_empty() {
-            println!("(no running servers)");
-            return Ok(());
-        }
-        for h in &self.servers.servers {
-            println!("{}  http://{}  {}", h.id, h.addr, h.root.display());
-        }
-        Ok(())
-    }
-
-    fn remove_server(&mut self, id: u32) -> Result<()> {
-        if self.servers.remove(id) {
-            println!("stopped server {id}");
-        } else {
-            bail!("no running server with id {id}");
-        }
-        Ok(())
-    }
-
     // ---- child terminals ------------------------------------------------
 
     fn create_child(&mut self, name: Option<String>) -> Result<()> {
-        // Prepare state and release the lock before spawning (a child shell can
-        // live a long time; we must not hold the config lock meanwhile).
         let (child_name, project, env_file) = {
             let _lock = Lock::acquire()?;
             let mut s = config::load_state()?;
             let project = Self::current_project_name(&s)?;
-
             let child_name = match name {
                 Some(n) => n,
                 None => next_child_name(&s),
             };
-            s.children.insert(
-                child_name.clone(),
-                Child {
-                    name: child_name.clone(),
-                    project: project.clone(),
-                },
-            );
-            // Ensure the snapshot exists and is current before the child reads it.
+            s.children
+                .insert(child_name.clone(), Child { name: child_name.clone(), project: project.clone() });
             envgen::regenerate(&mut s, &project)?;
             config::save_state(&s)?;
             let env_file = paths::project_env_file(&project)?;
@@ -705,14 +762,8 @@ impl App {
         };
 
         zdotdir::ensure()?;
-        let ctx = SpawnCtx {
-            name: child_name.clone(),
-            project: project.clone(),
-            env_file,
-        };
+        let ctx = SpawnCtx { name: child_name.clone(), project: project.clone(), env_file };
 
-        // Prefer a separate terminal window; fall back to the current terminal
-        // when there is no X/Wayland display or no emulator (e.g. over SSH).
         match TerminalWindowSpawner::detect() {
             Some(spawner) => {
                 println!(
@@ -725,10 +776,7 @@ impl App {
             }
             None => {
                 let spawner = CurrentTerminalSpawner;
-                println!(
-                    "no terminal emulator/display found; running child '{child_name}' here [{}] (type 'exit' to return)",
-                    spawner.kind()
-                );
+                println!("no emulator/display; running child '{child_name}' here [{}] (exit to return)", spawner.kind());
                 if let SpawnOutcome::Returned(status) = spawner.spawn(&ctx)? {
                     println!("returned to warren (child '{child_name}' exited: {status})");
                 }
@@ -737,36 +785,31 @@ impl App {
         Ok(())
     }
 
-    fn list_child(&mut self) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let s = config::load_state()?;
-        if s.children.is_empty() {
-            println!("(no children)");
-            return Ok(());
-        }
-        for (name, c) in &s.children {
-            println!("{name}  (project '{}')", c.project);
-        }
-        Ok(())
-    }
-
-    fn remove_child(&mut self, name: &str) -> Result<()> {
-        let _lock = Lock::acquire()?;
-        let mut s = config::load_state()?;
-        if s.children.remove(name).is_none() {
-            bail!("no such child '{name}'");
-        }
-        config::save_state(&s)?;
-        println!("removed child record '{name}'");
-        Ok(())
-    }
-
-    /// Stop all background servers (called when the REPL exits).
     pub fn shutdown(&mut self) {
         let ids: Vec<u32> = self.servers.servers.iter().map(|s| s.id).collect();
         for id in ids {
             self.servers.remove(id);
         }
+    }
+
+    // ---- helpers --------------------------------------------------------
+
+    fn current_project_name(s: &State) -> Result<String> {
+        s.current_project
+            .clone()
+            .context("no current project; run:  create project <name>  /  use project <name>")
+    }
+
+    fn current_project(s: &State) -> Result<&Project> {
+        let name = Self::current_project_name(s)?;
+        Ok(s.projects.get(&name).expect("exists"))
+    }
+
+    fn current_host_name(s: &State, project: &str) -> Result<String> {
+        s.projects
+            .get(project)
+            .and_then(|p| p.current_host.clone())
+            .context("no current host; run:  create host <name>  /  use host <name>  (or use 'set project'/'set global')")
     }
 }
 
@@ -784,29 +827,60 @@ impl SecretKind {
     }
 }
 
-/// Regenerate every project that currently uses `account`.
-fn regenerate_for_account(s: &mut State, account: &str) -> Result<()> {
-    let affected: Vec<String> = s
-        .projects
-        .iter()
-        .filter(|(_, p)| p.active_account.as_deref() == Some(account))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for p in &affected {
-        envgen::regenerate(s, p)?;
+fn yn(b: bool) -> &'static str {
+    if b {
+        "set"
+    } else {
+        "-"
     }
-    Ok(())
 }
 
-/// Write a list's items to its wordlist file (0600).
-fn write_list_file(s: &State, name: &str) -> Result<()> {
-    let def = &s.lists[name];
+/// The context string `project/host as user` for prompts and messages.
+pub fn context_line(s: &State) -> String {
+    let Some(proj) = &s.current_project else {
+        return "-".to_string();
+    };
+    let p = s.projects.get(proj);
+    let mut out = proj.clone();
+    if let Some(h) = p.and_then(|p| p.current_host.as_ref()) {
+        out.push('/');
+        out.push_str(h);
+    }
+    if let Some(a) = p.and_then(|p| p.current_account.as_ref()) {
+        out.push_str(" as ");
+        out.push_str(a);
+    }
+    out
+}
+
+/// Parse `[global|project] <KEY> [rest...]` from the trailing args.
+fn parse_scope_key(rest: &[String], verb: &str) -> Result<(Scope, String, Vec<String>)> {
+    let mut it = rest.iter().cloned();
+    let first = it
+        .next()
+        .with_context(|| format!("usage: {verb} [global|project] <KEY> [= value]"))?;
+    let (scope, key) = match first.as_str() {
+        "global" => (
+            Scope::Global,
+            it.next().with_context(|| format!("usage: {verb} global <KEY> [= value]"))?,
+        ),
+        "project" => (
+            Scope::Project,
+            it.next().with_context(|| format!("usage: {verb} project <KEY> [= value]"))?,
+        ),
+        _ => (Scope::Host, first),
+    };
+    Ok((scope, key, it.collect()))
+}
+
+fn write_list_file(s: &State, project: &str, name: &str) -> Result<()> {
+    let def = &s.projects[project].lists[name];
     let mut body = String::new();
     for item in &def.items {
         body.push_str(item);
         body.push('\n');
     }
-    config::atomic_write(&paths::list_file(name)?, body.as_bytes())
+    config::atomic_write(&paths::list_file(project, name)?, body.as_bytes())
 }
 
 fn next_child_name(s: &State) -> String {
@@ -820,8 +894,15 @@ fn next_child_name(s: &State) -> String {
     }
 }
 
-/// Resolve LHOST for serving: tun0, else interactively pick an interface.
+/// Resolve LHOST for serving: a `set global LHOST` wins, else tun0, else ask.
 fn resolve_lhost() -> Result<Ipv4Addr> {
+    if let Ok(s) = config::load_state() {
+        if let Some(v) = s.global_env.get("LHOST") {
+            if let Ok(ip) = v.parse() {
+                return Ok(ip);
+            }
+        }
+    }
     if let Some(ip) = crate::lhost::detect()? {
         return Ok(ip);
     }
@@ -838,12 +919,9 @@ fn resolve_lhost() -> Result<Ipv4Addr> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     let idx: usize = line.trim().parse().context("not a number")?;
-    let choice = ifaces.get(idx.wrapping_sub(1)).context("out of range")?;
-    Ok(choice.1)
+    Ok(ifaces.get(idx.wrapping_sub(1)).context("out of range")?.1)
 }
 
-/// Pick a regular file under `root` with fzf (recursively). Returns the path
-/// relative to `root`, suitable for a URL.
 fn pick_file(root: &std::path::Path) -> Result<Option<String>> {
     let mut rels = Vec::new();
     collect_files(root, root, &mut rels);
@@ -871,7 +949,6 @@ fn collect_files(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<St
     }
 }
 
-/// Run fzf over `lines` and return the chosen line, or `None` on cancel.
 fn fzf_pick(lines: &[String], query: Option<&str>) -> Result<Option<String>> {
     let mut cmd = Command::new("fzf");
     cmd.arg("--no-sort").arg("--height=40%").arg("--reverse");
@@ -879,9 +956,7 @@ fn fzf_pick(lines: &[String], query: Option<&str>) -> Result<Option<String>> {
         cmd.arg("--query").arg(q);
     }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .context("launching fzf (install fzf: sudo apt install fzf)")?;
+    let mut child = cmd.spawn().context("launching fzf (install fzf: sudo apt install fzf)")?;
     {
         let mut stdin = child.stdin.take().context("fzf stdin")?;
         for line in lines {
@@ -889,7 +964,6 @@ fn fzf_pick(lines: &[String], query: Option<&str>) -> Result<Option<String>> {
         }
     }
     let output = child.wait_with_output()?;
-    // fzf exits 130 on Esc/Ctrl-C.
     if !output.status.success() {
         return Ok(None);
     }
@@ -901,7 +975,6 @@ fn fzf_pick(lines: &[String], query: Option<&str>) -> Result<Option<String>> {
     }
 }
 
-/// Best-effort Kerberos ticket expiry from `klist -c`.
 fn ticket_expiry(ccache: &str) -> Option<String> {
     let out = Command::new("klist").arg("-c").arg(ccache).output().ok()?;
     if !out.status.success() {
@@ -909,17 +982,13 @@ fn ticket_expiry(ccache: &str) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = text.lines().collect();
-    // Find the table header and the column where "Expires" starts.
     let header_idx = lines.iter().position(|l| l.contains("Valid starting") && l.contains("Expires"))?;
     let col = lines[header_idx].find("Expires")?;
-    // First data row after the header.
     let row = lines.get(header_idx + 1)?;
     if row.len() <= col {
         return None;
     }
-    let tail = &row[col..];
-    // "MM/DD/YY HH:MM:SS" -> take the first two whitespace tokens.
-    let mut it = tail.split_whitespace();
+    let mut it = row[col..].split_whitespace();
     let d = it.next()?;
     let t = it.next().unwrap_or("");
     Some(format!("{d} {t}").trim().to_string())

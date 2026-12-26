@@ -1,47 +1,66 @@
 //! Persisted data model (serialised as TOML in `state.toml`).
 //!
-//! Secrets (passwords, hashes, ticket paths) are stored here too. The whole
-//! file is written 0600 inside a 0700 directory; `list-*` output masks them.
+//! Scopes, inner to outer: a host's vars override the project's vars, which
+//! override the global vars. Everything a project owns (env, hosts, accounts,
+//! lists, selections) lives inside the project, so a project is self-contained
+//! and can be exported/imported. Only `global` vars and the command book sit
+//! above projects.
+//!
+//! Secrets (passwords, hashes, ticket paths) are stored here in plain text; the
+//! file is written 0600 inside a 0700 directory, `show`/`list` mask them, and
+//! JSON export omits password/hash values.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct State {
-    /// Project selected by `use-project`; new children pin to it.
+    /// Project selected as the current context; new children pin to it.
     #[serde(default)]
     pub current_project: Option<String>,
+    /// `set global` variables shared by every project (e.g. LHOST, DC).
+    #[serde(default)]
+    pub global_env: BTreeMap<String, String>,
     #[serde(default)]
     pub projects: BTreeMap<String, Project>,
-    #[serde(default)]
-    pub accounts: BTreeMap<String, Account>,
-    /// Keyed by FQDN.
-    #[serde(default)]
-    pub hosts: BTreeMap<String, Host>,
-    #[serde(default)]
-    pub lists: BTreeMap<String, ListDef>,
+    /// Child-terminal records, pinned to a project.
     #[serde(default)]
     pub children: BTreeMap<String, Child>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Project {
-    /// User-defined variables from `add-env`.
+    /// `set project` variables, shared by every host in this project.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Target boxes, keyed by name.
     #[serde(default)]
-    pub active_account: Option<String>,
+    pub hosts: BTreeMap<String, Host>,
     #[serde(default)]
-    pub active_host: Option<String>,
-    /// Every env key warren has ever exported for this project. Used to emit
-    /// `unset` for keys that have since been removed, so a child that reloads
-    /// late still converges to the correct state.
+    pub accounts: BTreeMap<String, Account>,
+    #[serde(default)]
+    pub lists: BTreeMap<String, ListDef>,
+    /// The box currently being worked (its vars are the innermost scope).
+    #[serde(default)]
+    pub current_host: Option<String>,
+    /// The account currently used for enumeration (RUSER/PASS/HASH/KRB5CCNAME).
+    #[serde(default)]
+    pub current_account: Option<String>,
+    /// Every env key ever exported for this project, so a late-reloading child
+    /// gets stale keys unset.
     #[serde(default)]
     pub managed_keys: BTreeSet<String>,
 }
 
+/// A target box: just a bag of `set`-scope variables (RHOST, DOMAIN, DC, ...).
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Host {
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+}
+
 /// A credential bundle. Passwords and hashes are kept as history (newest last);
-/// `use-account` exports the most recent of each.
+/// `use account` exports the most recent of each.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Account {
     #[serde(default)]
@@ -53,18 +72,7 @@ pub struct Account {
     pub ticket: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct Host {
-    pub fqdn: String,
-    #[serde(default)]
-    pub dc: bool,
-    /// Domain name; only meaningful for a DC. `realm` is derived by uppercasing.
-    #[serde(default)]
-    pub domain: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListKind {
     User,
     Pass,
@@ -77,8 +85,7 @@ pub struct ListDef {
     pub items: Vec<String>,
 }
 
-/// Wrapper so `ListDef` can `#[derive(Default)]`.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListKindStored {
     #[default]

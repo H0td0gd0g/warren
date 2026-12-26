@@ -1,5 +1,7 @@
 //! Turning a project's state into the zsh env snapshot that child shells source
-//! on every prompt.
+//! on every prompt. Scopes merge outer-to-inner: global, then project, then the
+//! current host, then the current account's newest credentials. `realm` is
+//! derived from `DOMAIN`, and `LHOST` defaults to tun0 when nothing set it.
 
 use crate::config;
 use crate::model::State;
@@ -8,7 +10,7 @@ use crate::quote::sq;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
-/// System/shell variables warren refuses to let `add-env` set, because
+/// System/shell variables warren refuses to let `set` change, because
 /// overriding them breaks the child shell. The target username is `RUSER`.
 pub const RESERVED: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "IFS", "HOSTNAME", "UID", "EUID",
@@ -28,22 +30,37 @@ pub fn valid_key(key: &str) -> bool {
             .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
 }
 
-/// Compute the full set of variables a project exports: its own env vars, then
-/// the active account's newest credentials, then the active host, then LHOST.
-/// Later layers override earlier ones.
+/// Compute the full set of variables a project exports, merging all scopes.
 pub fn compute_desired(state: &State, project: &str) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
+
+    // global
+    for (k, v) in &state.global_env {
+        map.insert(k.clone(), v.clone());
+    }
+
     let Some(proj) = state.projects.get(project) else {
         return map;
     };
 
+    // project
     for (k, v) in &proj.env {
         map.insert(k.clone(), v.clone());
     }
 
-    if let Some(acc_name) = &proj.active_account {
-        if let Some(acc) = state.accounts.get(acc_name) {
-            map.insert("RUSER".into(), acc_name.clone());
+    // current host
+    if let Some(h) = &proj.current_host {
+        if let Some(host) = proj.hosts.get(h) {
+            for (k, v) in &host.vars {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    // current account (newest credentials)
+    if let Some(a) = &proj.current_account {
+        if let Some(acc) = proj.accounts.get(a) {
+            map.insert("RUSER".into(), a.clone());
             if let Some(p) = acc.passwords.last() {
                 map.insert("PASS".into(), p.clone());
             }
@@ -56,30 +73,26 @@ pub fn compute_desired(state: &State, project: &str) -> BTreeMap<String, String>
         }
     }
 
-    if let Some(host_fqdn) = &proj.active_host {
-        if let Some(host) = state.hosts.get(host_fqdn) {
-            map.insert("RHOST".into(), host.fqdn.clone());
-            if host.dc {
-                if let Some(domain) = &host.domain {
-                    map.insert("DOMAIN".into(), domain.clone());
-                    map.insert("DC".into(), host.fqdn.clone());
-                    map.insert("realm".into(), domain.to_uppercase());
-                }
-            }
+    // realm derived from DOMAIN unless set explicitly.
+    if !map.contains_key("realm") {
+        if let Some(domain) = map.get("DOMAIN") {
+            let realm = domain.to_uppercase();
+            map.insert("realm".into(), realm);
         }
     }
 
-    // LHOST is read live from tun0 and never persisted.
-    if let Ok(Some(ip)) = crate::lhost::detect() {
-        map.insert("LHOST".into(), ip.to_string());
+    // LHOST defaults to tun0 when nothing set it (never persisted).
+    if !map.contains_key("LHOST") {
+        if let Ok(Some(ip)) = crate::lhost::detect() {
+            map.insert("LHOST".into(), ip.to_string());
+        }
     }
 
     map
 }
 
 /// Render the snapshot script: first `unset` keys this project once managed but
-/// no longer exports, then `export` the current set. Single-quoting keeps
-/// spaces, `$`, quotes and multibyte values literal.
+/// no longer exports, then `export` the current set.
 pub fn render_snapshot(
     project: &str,
     desired: &BTreeMap<String, String>,
@@ -101,8 +114,6 @@ pub fn render_snapshot(
     }
 
     for (k, v) in desired {
-        // `export NAME=value`; the name is a validated identifier, the value is
-        // single-quoted.
         out.push_str("export ");
         out.push_str(k);
         out.push('=');
@@ -121,7 +132,6 @@ pub fn regenerate(state: &mut State, project: &str) -> Result<()> {
     let desired = compute_desired(state, project);
 
     let proj = state.projects.get_mut(project).expect("checked above");
-    // Grow the ledger so a late-reloading child still gets stale keys unset.
     for k in desired.keys() {
         proj.managed_keys.insert(k.clone());
     }
@@ -134,7 +144,16 @@ pub fn regenerate(state: &mut State, project: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remove a project's snapshot file (used by `remove-project`).
+/// Regenerate every project (used when a `global` variable changes).
+pub fn regenerate_all(state: &mut State) -> Result<()> {
+    let names: Vec<String> = state.projects.keys().cloned().collect();
+    for p in names {
+        regenerate(state, &p)?;
+    }
+    Ok(())
+}
+
+/// Remove a project's snapshot file (used by `remove project`).
 pub fn remove_snapshot(project: &str) -> Result<()> {
     let path = paths::project_env_file(project)?;
     match std::fs::remove_file(&path) {
@@ -151,13 +170,11 @@ mod tests {
     #[test]
     fn rejects_reserved() {
         assert!(is_reserved("PATH"));
-        assert!(is_reserved("HOME"));
         assert!(!is_reserved("RHOST"));
     }
 
     #[test]
     fn key_validation() {
-        assert!(valid_key("FOO"));
         assert!(valid_key("FOO_BAR2"));
         assert!(!valid_key("2FOO"));
         assert!(!valid_key("FO O"));

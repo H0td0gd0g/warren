@@ -12,73 +12,84 @@
 git clone https://github.com/H0td0gd0g/warren
 cd warren
 cargo install --path .        # ~/.cargo/bin/warren に入る
-```
-
-依存: `zsh`、`fzf`(コマンド/ファイル選択)、`xclip`(クリップボード)。
-
-```bash
-sudo apt install fzf xclip
+sudo apt install fzf xclip    # 依存: fzf(選択), xclip(クリップボード)
 ```
 
 ## 使い方
 
-- `warren` … 親 REPL を起動。設定はここで行う。
-- `create-child` … 別ウィンドウの子ターミナルを開く(親の設定を環境変数で継承。
-  親側の変更は起動中の子にも次プロンプトで反映。削除した変数は unset)。
+- `warren` … 親 REPL を起動。プロンプトに現在地を表示:`warren <project>/<host> as <user> >`
+- `create child` … 別ウィンドウの子ターミナルを開く(親の設定を環境変数で継承。親側の
+  変更は起動中の子にも次プロンプトで反映。削除した変数は unset)。
 - `warren <cmd> …` … 子や通常シェルからも同じ設定を操作できる。
 - REPL 内で `help`、`exit` で終了。
 
-コマンドは「動詞-名詞」。動詞は `create` / `use` / `add` / `list` / `remove` / `find`。
+### スコープ(msfconsole 風)
 
-### プロジェクト・環境変数
-```
-create-project <name>      use-project <name>      list-project    remove-project <name>
-add-env <KEY> [VALUE]      list-env                remove-env <KEY>
-```
-`VALUE` 省略で非表示入力。`list-env` は秘密値をマスク。`PATH`/`HOME`/`USER` 等は上書き不可。
+変数は3段で、内側が優先されます: `global < project < host`。
 
-### 認証情報  → `use-account` で `RUSER` `PASS` `HASH` `KRB5CCNAME` を反映
 ```
-create-account <name>      add-password <name> [v]   add-hash <name> [v]
-add-ticket <name> <ccache> list-account              remove-account <name>   use-account <name>
-```
-パスワード/ハッシュ/チケットは秘密値(非表示入力・マスク・履歴保持)。
-
-### ホスト  → `use-host` で `RHOST`(DC なら `DOMAIN` `DC` `realm` も)を反映
-```
-create-host <fqdn> [--dc --domain <d>]   list-host   remove-host <fqdn>   use-host <fqdn>
-```
-`--domain` は `--dc` 付きのみ。`realm` はドメイン名を大文字化。
-
-### リスト(スプレー/総当り)  → `-U`/`-P` 用のパスを返す
-```
-create-list <name> --kind user|pass      add-item <list> <v>      list-list   remove-list <name>
+set <KEY> [= value]            # 現在の host(RHOST, DOMAIN, DC など)
+set project <KEY> [= value]    # 現在のプロジェクト全ホスト共通
+set global  <KEY> [= value]    # 全プロジェクト共通(LHOST など)
+unset [project|global] <KEY>
+show                           # 現在地と実効環境を表示(秘密値マスク)
 ```
 
-### コマンド集(`~/.config/warren/commands.toml`、手編集可)
-```
-add-command --name <n> --tool <t> --template '<cmd>'     find-command [word]     remove-command <n>
-```
-`find-command` は fzf で選択。子シェルでは **Ctrl-o** でプロンプトに挿入(自動実行せず、`$RHOST` 等は変数名のまま)。
+- `DOMAIN` を set すると `realm` を自動で大文字化して出力。
+- `LHOST` は未設定なら `tun0` から自動取得。`set global LHOST <ip>` で固定も可。
+- `PATH` / `HOME` / `USER` 等の上書きは拒否。ユーザー名には `RUSER`。
 
-### HTTP サーバ(ペイロード配信)
-```
-create-server [dir]        list-server        remove-server <id>
-```
-LHOST(tun0)限定・指定ディレクトリ外は配信しない。選んだファイルの
-wget/curl/iwr/certutil を生成して xclip でコピー。
+### セッション例
 
-### 子ターミナル
 ```
-create-child [name]        list-child         remove-child <name>
+warren - > create project lab
+warren lab > create host dc01
+warren lab/dc01 > set RHOST 10.10.10.5
+warren lab/dc01 > set DOMAIN corp.local          # realm=CORP.LOCAL
+warren lab/dc01 > set global LHOST 10.10.15.20
+warren lab/dc01 > create account svc_sql          # 非表示でパス/ハッシュ入力
+warren lab/dc01 > use account svc_sql             # RUSER/PASS/HASH/KRB5CCNAME
+warren lab/dc01 as svc_sql > show
+warren lab/dc01 as svc_sql > create child          # dc01 を引き継いだ子
+warren lab/dc01 as svc_sql > export lab.json       # 秘密値は含めない
 ```
+
+### コマンド一覧
+
+```
+projects : create project <n>   use project <n>   list projects   remove project <n>
+           export [path]        import <path>                 # 現在のプロジェクト ⇔ JSON
+hosts    : create host <n>      use host <n>      list hosts    remove host <n>
+options  : set [global|project] <KEY> [= value]   unset [global|project] <KEY>   show
+accounts : create account <n>   add password|hash <acct> [v]   add ticket <acct> <ccache>
+           use account <n>      list accounts     remove account <n>
+lists    : create list <n> --kind user|pass       add item <list> <v>
+           list lists           remove list <n>               # -U/-P 用のパスを返す
+tools    : add command --name <n> --tool <t> --template '<cmd>'
+           search [word]        remove command <n>            # 子では Ctrl-o で挿入
+servers  : create server [dir]  list servers      remove server <id>
+children : create child [name]  list children     remove child <n>
+```
+
+- `find-command` 相当は `search`。選んだコマンドは `$RHOST` 等を**変数名のまま**挿入(自動実行しない)。
+- `create server` は LHOST 限定・指定ディレクトリ外は配信せず、選んだファイルの
+  wget/curl/iwr/certutil を生成して xclip でコピー。
+- コマンド集は `~/.config/warren/commands.toml`(手編集可)。
+
+## JSON エクスポート/インポート
+
+`export [path]` で**現在のプロジェクト**(env / hosts / accounts / lists / 選択状態)を
+JSON 化。`import <path>` で復元。**password/hash の値は含めません**(持っているかの真偽と
+ユーザ名・ticket パスのみ)。インポート後に `add password|hash` で入れ直してください。
 
 ## 安全性
 
 設定は `~/.config/warren/`(dir 700 / file 600)。秘密値は引数・ログ・REPL 履歴に残さず、
-シェルへ渡す値は常にクォート(空白・引用符・`$`・日本語も安全)。設定は flock で排他し
-一時ファイルからの rename で原子的に書き込む。Kerberos 設定・DC 時刻同期は warren では
-行わず、別の `krb-setup` が `DOMAIN` / `DC` / `realm` / `KRB5CCNAME` を読んで実施する前提。
+非表示入力・`list`/`show` でマスク。シェルへ渡す値は常にクォート(空白・引用符・`$`・
+日本語も安全)。設定は flock で排他し一時ファイルからの rename で原子的に書き込む。
+※ state.toml 内の password/hash は平文で保存されます(暗号化なし)。
+Kerberos 設定・DC 時刻同期は warren では行わず、別の `krb-setup` が `DOMAIN` / `DC` /
+`realm` / `KRB5CCNAME` を読んで実施する前提。
 
 ## ビルド・テスト
 

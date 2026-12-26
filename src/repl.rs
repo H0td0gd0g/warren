@@ -104,27 +104,31 @@ pub fn run() -> Result<()> {
 }
 
 fn print_prompt() {
-    let project = config::load_state()
+    let ctx = config::load_state()
         .ok()
-        .and_then(|s| s.current_project)
+        .map(|s| crate::app::context_line(&s))
         .unwrap_or_else(|| "-".to_string());
-    print!("warren[{project}]> ");
+    print!("warren {ctx} > ");
     io::stdout().flush().ok();
 }
 
 fn print_help() {
     println!(
-        r#"commands (verb-noun; verbs: add/create/list/remove/use/find)
+        r#"commands (msfconsole-style: <verb> <noun> ...)
 
- projects/env : create-project  use-project  list-project  remove-project
-                add-env  list-env  remove-env
- accounts     : create-account  add-password  add-hash  add-ticket
-                list-account  remove-account  use-account
- lists        : create-list --kind user|pass  add-item  list-list  remove-list
- hosts        : create-host [--dc --domain <d>]  list-host  remove-host  use-host
- commands     : add-command  find-command [word]  remove-command
- http servers : create-server [dir]  list-server  remove-server <id>
- children     : create-child [name]  list-child  remove-child <name>
+ projects : create project <n>   use project <n>   list projects   remove project <n>
+            export [path]         import <path>
+ hosts    : create host <n>      use host <n>      list hosts      remove host <n>
+ options  : set [global|project] <KEY> [= value]     unset [global|project] <KEY>     show
+            (set with no scope targets the current host; DOMAIN -> realm auto; LHOST defaults to tun0)
+ accounts : create account <n>   add password|hash <acct> [v]   add ticket <acct> <ccache>
+            use account <n>       list accounts     remove account <n>
+ lists    : create list <n> --kind user|pass        add item <list> <v>
+            list lists            remove list <n>
+ tools    : add command --name <n> --tool <t> --template '<cmd>'
+            search [word]         remove command <n>        (in a child: Ctrl-o to insert)
+ servers  : create server [dir]  list servers      remove server <id>
+ children : create child [name]  list children     remove child <n>
 
  any command also works as `warren <cmd> ...` from a child or plain shell.
  exit / quit, help / ?"#

@@ -1,6 +1,6 @@
-//! Command-line / REPL grammar. The same verbs work as `warren <cmd>` from any
-//! shell and as bare `<cmd>` inside the warren REPL. Verbs are verb-noun; the
-//! only verbs are add / create / list / remove / use / find.
+//! Command / REPL grammar, msfconsole-flavoured: `<verb> <noun> …`, plus
+//! `set` / `set global` / `set project` for options. The same grammar works as
+//! `warren <cmd>` from any shell and as a bare command inside the REPL.
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -19,72 +19,97 @@ pub enum KindArg {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    // ---- projects & env ----
-    #[command(name = "create-project")]
-    CreateProject { name: String },
-    #[command(name = "use-project")]
-    UseProject { name: String },
-    #[command(name = "list-project")]
-    ListProject,
-    #[command(name = "remove-project")]
-    RemoveProject { name: String },
+    /// create <project|host|account|list|server|child>
+    #[command(subcommand)]
+    Create(CreateCmd),
+    /// use <project|host|account>
+    #[command(subcommand)]
+    Use(UseCmd),
+    /// list <projects|hosts|accounts|lists|servers|children>
+    #[command(subcommand)]
+    List(ListCmd),
+    /// remove <project|host|account|list|server|child|command>
+    #[command(subcommand)]
+    Remove(RemoveCmd),
+    /// add <password|hash|ticket|item|command>
+    #[command(subcommand)]
+    Add(AddCmd),
 
-    #[command(name = "add-env")]
-    AddEnv { key: String, value: Option<String> },
-    #[command(name = "list-env")]
-    ListEnv,
-    #[command(name = "remove-env")]
-    RemoveEnv { key: String },
+    /// set [global|project] <KEY> [=] [value]
+    Set {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// unset [global|project] <KEY>
+    Unset {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Show the current context and its effective environment
+    Show,
 
-    // ---- accounts ----
-    #[command(name = "create-account")]
-    CreateAccount { name: String },
-    #[command(name = "add-password")]
-    AddPassword { name: String, value: Option<String> },
-    #[command(name = "add-hash")]
-    AddHash { name: String, value: Option<String> },
-    #[command(name = "add-ticket")]
-    AddTicket { name: String, ccache: String },
-    #[command(name = "list-account")]
-    ListAccount,
-    #[command(name = "remove-account")]
-    RemoveAccount { name: String },
-    #[command(name = "use-account")]
-    UseAccount { name: String },
+    /// Pick a command from the book (fzf); in a child, Ctrl-o inserts it
+    Search {
+        word: Option<String>,
+        #[arg(long)]
+        print: bool,
+    },
 
-    // ---- lists ----
-    #[command(name = "create-list")]
-    CreateList {
+    /// Export the current project to JSON (no secrets)
+    Export { path: Option<String> },
+    /// Import a project from JSON
+    Import { path: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CreateCmd {
+    Project { name: String },
+    Host { name: String },
+    Account { name: String },
+    List {
         name: String,
         #[arg(long, value_enum)]
         kind: KindArg,
     },
-    #[command(name = "add-item")]
-    AddItem { list: String, value: String },
-    #[command(name = "list-list")]
-    ListList,
-    #[command(name = "remove-list")]
-    RemoveList { name: String },
+    Server { dir: Option<String> },
+    Child { name: Option<String> },
+}
 
-    // ---- hosts ----
-    #[command(name = "create-host")]
-    CreateHost {
-        fqdn: String,
-        #[arg(long)]
-        dc: bool,
-        #[arg(long)]
-        domain: Option<String>,
-    },
-    #[command(name = "list-host")]
-    ListHost,
-    #[command(name = "remove-host")]
-    RemoveHost { fqdn: String },
-    #[command(name = "use-host")]
-    UseHost { fqdn: String },
+#[derive(Subcommand, Debug)]
+pub enum UseCmd {
+    Project { name: String },
+    Host { name: String },
+    Account { name: String },
+}
 
-    // ---- command book ----
-    #[command(name = "add-command")]
-    AddCommand {
+#[derive(Subcommand, Debug)]
+pub enum ListCmd {
+    Projects,
+    Hosts,
+    Accounts,
+    Lists,
+    Servers,
+    Children,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RemoveCmd {
+    Project { name: String },
+    Host { name: String },
+    Account { name: String },
+    List { name: String },
+    Server { id: u32 },
+    Child { name: String },
+    Command { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AddCmd {
+    Password { account: String, value: Option<String> },
+    Hash { account: String, value: Option<String> },
+    Ticket { account: String, ccache: String },
+    Item { list: String, value: String },
+    Command {
         #[arg(long)]
         name: String,
         #[arg(long)]
@@ -94,30 +119,12 @@ pub enum Cmd {
         #[arg(long, default_value = "")]
         note: String,
     },
-    #[command(name = "find-command")]
-    FindCommand {
-        word: Option<String>,
-        /// Run the picker and print the chosen template to stdout (used by the
-        /// child-shell widget to insert it at the prompt).
-        #[arg(long)]
-        print: bool,
-    },
-    #[command(name = "remove-command")]
-    RemoveCommand { name: String },
+}
 
-    // ---- http servers ----
-    #[command(name = "create-server")]
-    CreateServer { dir: Option<String> },
-    #[command(name = "list-server")]
-    ListServer,
-    #[command(name = "remove-server")]
-    RemoveServer { id: u32 },
-
-    // ---- child terminals ----
-    #[command(name = "create-child")]
-    CreateChild { name: Option<String> },
-    #[command(name = "list-child")]
-    ListChild,
-    #[command(name = "remove-child")]
-    RemoveChild { name: String },
+/// Where a `set`/`unset` applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    Project,
+    Host,
 }

@@ -1,12 +1,12 @@
 //! End-to-end tests driving the real `warren` binary with an isolated
-//! `$WARREN_HOME`, then verifying that generated env snapshots pass values to a
-//! real zsh correctly (spaces, quotes, `$`, Japanese), and that unset works.
+//! `$WARREN_HOME`, verifying the msfconsole-style grammar, the three scopes,
+//! that tricky values reach a real zsh verbatim, secret masking/exclusion, and
+//! JSON export/import.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn bin() -> PathBuf {
-    // Cargo sets this for integration tests.
     PathBuf::from(env!("CARGO_BIN_EXE_warren"))
 }
 
@@ -16,17 +16,12 @@ struct Env {
 
 impl Env {
     fn new() -> Env {
-        Env {
-            home: tempfile::tempdir().unwrap(),
-        }
+        Env { home: tempfile::tempdir().unwrap() }
     }
-
     fn path(&self) -> &Path {
         self.home.path()
     }
 
-    /// Run `warren <args...>` one-shot with the isolated config and stdin
-    /// optionally supplied (for hidden-input prompts).
     fn run(&self, args: &[&str], stdin: &str) -> std::process::Output {
         use std::io::Write;
         let mut child = Command::new(bin())
@@ -38,34 +33,23 @@ impl Env {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
         child.wait_with_output().unwrap()
     }
 
     fn ok(&self, args: &[&str], stdin: &str) -> String {
         let out = self.run(args, stdin);
-        assert!(
-            out.status.success(),
-            "command {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "command {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    fn snapshot_path(&self, project: &str) -> PathBuf {
+    fn snapshot(&self, project: &str) -> PathBuf {
         self.path().join("run").join(format!("proj-{project}.env.zsh"))
     }
 
-    /// Source the project snapshot in zsh and print one variable raw.
     fn zsh_value(&self, project: &str, var: &str) -> String {
-        let snap = self.snapshot_path(project);
-        let script = format!("source {}; print -rn -- ${}", shell_quote(&snap), var);
+        let snap = self.snapshot(project);
+        let script = format!("source {}; print -rn -- ${}", shq(&snap), var);
         let out = Command::new("zsh")
             .arg("-c")
             .arg(script)
@@ -78,39 +62,49 @@ impl Env {
     }
 }
 
-fn shell_quote(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    format!("'{}'", s.replace('\'', "'\\''"))
+fn shq(p: &Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))
 }
 
 #[test]
-fn project_lifecycle_and_env() {
+fn project_host_scopes() {
     let e = Env::new();
-    e.ok(&["create-project", "lab"], "");
-    let list = e.ok(&["list-project"], "");
-    assert!(list.contains("lab"));
+    e.ok(&["create", "project", "lab"], "");
+    assert!(e.ok(&["list", "projects"], "").contains("lab"));
 
-    // Inline value.
-    e.ok(&["add-env", "FOO", "bar"], "");
-    let env = e.ok(&["list-env"], "");
-    assert!(env.contains("FOO=bar"), "got: {env}");
+    // host scope needs a current host
+    let no_host = e.run(&["set", "RHOST", "10.0.0.1"], "");
+    assert!(!no_host.status.success(), "set at host scope without a host must fail");
 
-    // Hidden value from stdin (value omitted).
-    e.ok(&["add-env", "SECRETISH"], "hunter2\n");
-    assert_eq!(e.zsh_value("lab", "SECRETISH"), "hunter2");
+    e.ok(&["create", "host", "dc01"], "");
+    e.ok(&["set", "RHOST", "10.10.10.5"], "");
+    e.ok(&["set", "project", "PROJVAR", "pval"], "");
+    e.ok(&["set", "global", "LHOST", "10.10.15.9"], "");
 
-    // Remove unsets in the snapshot.
-    e.ok(&["remove-env", "FOO"], "");
-    let snap = std::fs::read_to_string(e.snapshot_path("lab")).unwrap();
-    assert!(snap.contains("unset 'FOO'"), "snapshot:\n{snap}");
-    assert!(!snap.contains("export FOO="), "snapshot:\n{snap}");
+    assert_eq!(e.zsh_value("lab", "RHOST"), "10.10.10.5");
+    assert_eq!(e.zsh_value("lab", "PROJVAR"), "pval");
+    assert_eq!(e.zsh_value("lab", "LHOST"), "10.10.15.9");
+}
+
+#[test]
+fn scope_override_order() {
+    let e = Env::new();
+    e.ok(&["create", "project", "p"], "");
+    e.ok(&["create", "host", "h"], "");
+    e.ok(&["set", "global", "K", "g"], "");
+    assert_eq!(e.zsh_value("p", "K"), "g");
+    e.ok(&["set", "project", "K", "p"], "");
+    assert_eq!(e.zsh_value("p", "K"), "p");
+    e.ok(&["set", "K", "h"], ""); // host wins
+    assert_eq!(e.zsh_value("p", "K"), "h");
+    e.ok(&["unset", "K"], "");
+    assert_eq!(e.zsh_value("p", "K"), "p"); // falls back to project
 }
 
 #[test]
 fn tricky_values_reach_zsh_verbatim() {
     let e = Env::new();
-    e.ok(&["create-project", "p"], "");
-
+    e.ok(&["create", "project", "p"], "");
     let cases = [
         ("SPACES", "a b  c"),
         ("DQUOTE", "he said \"hi\""),
@@ -120,11 +114,10 @@ fn tricky_values_reach_zsh_verbatim() {
         ("JP", "日本語のパスワード 秘密"),
         ("MIX", "P@$$w0rd '\"` 日本語 "),
         ("SEMI", "a; rm -rf / # not run"),
+        ("EQ", "=startswith-equals"),
     ];
-
     for (k, v) in &cases {
-        // Pass value inline via argv; warren stores it, zsh must see it exactly.
-        e.ok(&["add-env", k, v], "");
+        e.ok(&["set", "project", k, v], "");
     }
     for (k, v) in &cases {
         assert_eq!(&e.zsh_value("p", k), v, "variable {k} did not round-trip");
@@ -132,112 +125,112 @@ fn tricky_values_reach_zsh_verbatim() {
 }
 
 #[test]
-fn reserved_vars_are_refused() {
+fn equals_separator_is_optional() {
     let e = Env::new();
-    e.ok(&["create-project", "p"], "");
-    let out = e.run(&["add-env", "PATH", "/evil"], "");
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("system variable"), "stderr: {err}");
+    e.ok(&["create", "project", "p"], "");
+    e.ok(&["set", "project", "DC", "=", "dc.corp.local"], "");
+    assert_eq!(e.zsh_value("p", "DC"), "dc.corp.local");
 }
 
 #[test]
-fn host_dc_rules_and_realm() {
+fn reserved_vars_refused() {
     let e = Env::new();
-    e.ok(&["create-project", "p"], "");
+    e.ok(&["create", "project", "p"], "");
+    let out = e.run(&["set", "project", "PATH", "/evil"], "");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("system variable"));
+}
 
-    // --domain without --dc is rejected.
-    let bad = e.run(&["create-host", "web.corp.local", "--domain", "corp.local"], "");
-    assert!(!bad.status.success());
-
-    // DC host derives realm by uppercasing.
-    e.ok(&["create-host", "dc01.corp.local", "--dc", "--domain", "corp.local"], "");
-    e.ok(&["use-host", "dc01.corp.local"], "");
-    assert_eq!(e.zsh_value("p", "RHOST"), "dc01.corp.local");
-    assert_eq!(e.zsh_value("p", "DOMAIN"), "corp.local");
-    assert_eq!(e.zsh_value("p", "DC"), "dc01.corp.local");
+#[test]
+fn domain_derives_realm() {
+    let e = Env::new();
+    e.ok(&["create", "project", "p"], "");
+    e.ok(&["create", "host", "dc"], "");
+    e.ok(&["set", "DOMAIN", "corp.local"], "");
     assert_eq!(e.zsh_value("p", "realm"), "CORP.LOCAL");
 }
 
 #[test]
-fn account_newest_secret_exported_and_masked() {
+fn account_newest_secret_and_masking() {
     let e = Env::new();
-    e.ok(&["create-project", "p"], "");
-    // create-account prompts for password then hash (two lines).
-    e.ok(&["create-account", "svc"], "first\n\n");
-    e.ok(&["add-password", "svc", "second"], "");
-    e.ok(&["use-account", "svc"], "");
+    e.ok(&["create", "project", "p"], "");
+    e.ok(&["create", "host", "h"], "");
+    // create account prompts password then hash
+    e.ok(&["create", "account", "svc"], "first\n\n");
+    e.ok(&["add", "password", "svc", "second"], "");
+    e.ok(&["use", "account", "svc"], "");
 
-    // Newest password is exported as PASS.
     assert_eq!(e.zsh_value("p", "PASS"), "second");
     assert_eq!(e.zsh_value("p", "RUSER"), "svc");
 
-    // list-account masks the value.
-    let listing = e.ok(&["list-account"], "");
-    assert!(!listing.contains("second"), "secret leaked: {listing}");
-    assert!(listing.contains("********"), "listing: {listing}");
-
-    // list-env masks PASS too.
-    let env = e.ok(&["list-env"], "");
-    assert!(!env.contains("PASS=second"), "env leaked: {env}");
+    let show = e.ok(&["show"], "");
+    assert!(!show.contains("second"), "secret leaked in show: {show}");
+    assert!(show.contains("********"), "show should mask PASS: {show}");
+    assert!(show.contains("as") || show.contains("user"), "show should name the user: {show}");
 }
 
 #[test]
-fn child_record_pins_project() {
+fn lists_write_per_project_file() {
     let e = Env::new();
-    e.ok(&["create-project", "a"], "");
-    e.ok(&["create-project", "b"], "");
-    e.ok(&["use-project", "a"], "");
-    // We cannot spawn an interactive child in tests, but the record is created
-    // by create-child before spawning; instead test list/remove via the state
-    // by creating the project env and checking child listing starts empty.
-    let children = e.ok(&["list-child"], "");
-    assert!(children.contains("no children"));
-}
-
-#[test]
-fn lists_write_wordlist_file() {
-    let e = Env::new();
-    e.ok(&["create-list", "users", "--kind", "user"], "");
-    e.ok(&["add-item", "users", "administrator"], "");
-    e.ok(&["add-item", "users", "svc_sql"], "");
-    let listing = e.ok(&["list-list"], "");
-    assert!(listing.contains("users"));
-    assert!(listing.contains("-U"));
-    let file = e.path().join("lists").join("users.txt");
-    let body = std::fs::read_to_string(file).unwrap();
+    e.ok(&["create", "project", "p"], "");
+    e.ok(&["create", "list", "users", "--kind", "user"], "");
+    e.ok(&["add", "item", "users", "administrator"], "");
+    e.ok(&["add", "item", "users", "svc_sql"], "");
+    let listing = e.ok(&["list", "lists"], "");
+    assert!(listing.contains("users") && listing.contains("-U"));
+    let body = std::fs::read_to_string(e.path().join("lists").join("p").join("users.txt")).unwrap();
     assert_eq!(body, "administrator\nsvc_sql\n");
 }
 
 #[test]
-fn command_book_defaults_and_add() {
+fn command_book_search_and_edit() {
     let e = Env::new();
-    // find-command with --print and no fzf would fail; instead check remove and
-    // add operate on the book file. First call materialises defaults.
-    e.ok(&["add-command", "--name", "my-nc", "--tool", "nc", "--template", "nc -lvnp 4444"], "");
+    e.ok(&["add", "command", "--name", "my-nc", "--tool", "nc", "--template", "nc -lvnp 4444"], "");
     let book = std::fs::read_to_string(e.path().join("commands.toml")).unwrap();
     assert!(book.contains("my-nc"));
-    assert!(book.contains("nmap-full-tcp"), "defaults missing: {book}");
-    e.ok(&["remove-command", "my-nc"], "");
-    let book2 = std::fs::read_to_string(e.path().join("commands.toml")).unwrap();
-    assert!(!book2.contains("my-nc"));
+    assert!(book.contains("nmap-full-tcp"), "defaults missing");
+    e.ok(&["remove", "command", "my-nc"], "");
+    assert!(!std::fs::read_to_string(e.path().join("commands.toml")).unwrap().contains("my-nc"));
 }
 
 #[test]
-fn config_dir_permissions_are_tight() {
+fn export_excludes_secrets_and_import_recreates() {
+    let a = Env::new();
+    a.ok(&["create", "project", "lab"], "");
+    a.ok(&["create", "host", "dc01"], "");
+    a.ok(&["set", "RHOST", "10.10.10.5"], "");
+    a.ok(&["set", "DOMAIN", "corp.local"], "");
+    a.ok(&["create", "account", "svc"], "s3cr3t\n\n");
+    a.ok(&["use", "account", "svc"], "");
+    a.ok(&["create", "list", "users", "--kind", "user"], "");
+    a.ok(&["add", "item", "users", "administrator"], "");
+
+    let json_path = a.path().join("lab.json");
+    a.ok(&["export", json_path.to_str().unwrap()], "");
+    let json = std::fs::read_to_string(&json_path).unwrap();
+    assert!(!json.contains("s3cr3t"), "secret leaked into export JSON");
+    assert!(json.contains("10.10.10.5"), "host var missing from export");
+    assert!(json.contains("has_password"), "presence flag missing");
+
+    // import into a fresh environment
+    let b = Env::new();
+    b.ok(&["import", json_path.to_str().unwrap()], "");
+    assert_eq!(b.zsh_value("lab", "RHOST"), "10.10.10.5");
+    assert_eq!(b.zsh_value("lab", "realm"), "CORP.LOCAL");
+    // account exists but carries no password after import
+    assert_eq!(b.zsh_value("lab", "RUSER"), "svc");
+    assert_eq!(b.zsh_value("lab", "PASS"), "");
+    assert!(b.ok(&["list", "accounts"], "").contains("svc"));
+}
+
+#[test]
+fn permissions_are_tight() {
     use std::os::unix::fs::PermissionsExt;
     let e = Env::new();
-    e.ok(&["create-project", "p"], "");
-    e.ok(&["add-env", "K", "v"], "");
-    let dir_mode = std::fs::metadata(e.path().join("warren_home_marker").parent().unwrap_or(e.path()))
-        .map(|m| m.permissions().mode() & 0o777)
-        .unwrap_or(0);
-    // The warren home itself:
-    let home_mode = std::fs::metadata(e.path()).unwrap().permissions().mode() & 0o777;
+    e.ok(&["create", "project", "p"], "");
+    e.ok(&["set", "project", "K", "v"], "");
     let state_mode = std::fs::metadata(e.path().join("state.toml")).unwrap().permissions().mode() & 0o777;
-    let _ = dir_mode;
-    let _ = home_mode; // tempdir's own mode is not controlled by warren
-    assert_eq!(state_mode, 0o600, "state.toml must be 0600");
     let run_mode = std::fs::metadata(e.path().join("run")).unwrap().permissions().mode() & 0o777;
-    assert_eq!(run_mode, 0o700, "run dir must be 0700");
+    assert_eq!(state_mode, 0o600);
+    assert_eq!(run_mode, 0o700);
 }

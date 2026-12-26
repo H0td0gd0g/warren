@@ -46,15 +46,20 @@ pub fn project_env_file(project: &str) -> Result<PathBuf> {
     Ok(run_dir()?.join(format!("proj-{safe}.env.zsh")))
 }
 
-/// Directory where `create-list` materialises wordlists for `-U`/`-P`.
+/// Directory where lists are materialised for `-U`/`-P`, per project.
 pub fn lists_dir() -> Result<PathBuf> {
     Ok(home()?.join("lists"))
 }
 
-pub fn list_file(name: &str) -> Result<PathBuf> {
-    let safe: String = name
-        .chars()
+fn sanitize(s: &str) -> String {
+    s.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    Ok(lists_dir()?.join(format!("{safe}.txt")))
+        .collect()
+}
+
+/// Wordlist file for a list in a project.
+pub fn list_file(project: &str, name: &str) -> Result<PathBuf> {
+    Ok(lists_dir()?
+        .join(sanitize(project))
+        .join(format!("{}.txt", sanitize(name))))
 }

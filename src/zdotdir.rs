@@ -46,7 +46,7 @@ __warren_reload   # apply immediately for the first prompt
 __warren_find_command() {
   local bin=${WARREN_BIN:-warren}
   local sel
-  sel=$($bin find-command --print 2>/dev/null)
+  sel=$($bin search --print 2>/dev/null)
   if [[ -n $sel ]]; then
     LBUFFER+=$sel
   fi

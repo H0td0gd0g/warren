@@ -10,6 +10,7 @@ mod cli;
 mod cmdbook;
 mod config;
 mod envgen;
+mod export;
 mod lhost;
 mod model;
 mod paths;
