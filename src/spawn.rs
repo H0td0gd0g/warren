@@ -164,6 +164,50 @@ fn which(cmd: &str) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
+/// Launches the child as a new window in the current tmux session. Used when
+/// warren is running inside tmux (`$TMUX` set), so the child stays inside tmux
+/// instead of opening a detached X window that a full-screen tmux hides.
+pub struct TmuxSpawner;
+
+impl TmuxSpawner {
+    pub fn detect() -> Option<TmuxSpawner> {
+        if std::env::var_os("TMUX").is_some() && which("tmux").is_some() {
+            Some(TmuxSpawner)
+        } else {
+            None
+        }
+    }
+}
+
+impl ChildSpawner for TmuxSpawner {
+    fn kind(&self) -> &'static str {
+        "tmux-window"
+    }
+
+    fn spawn(&self, ctx: &SpawnCtx) -> Result<SpawnOutcome> {
+        let script = write_launcher(ctx)?;
+        // WARREN_TMUX=pane splits the current window instead of a new window.
+        let pane = std::env::var("WARREN_TMUX").map(|v| v == "pane").unwrap_or(false);
+        let window_name = format!("warren-{}", ctx.name);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+        let mut cmd = Command::new("tmux");
+        if pane {
+            cmd.args(["split-window", "-c"]);
+            cmd.arg(&cwd);
+        } else {
+            cmd.args(["new-window", "-n", &window_name, "-c"]);
+            cmd.arg(&cwd);
+        }
+        cmd.arg(&script);
+        let status = cmd.status().context("running tmux new-window")?;
+        if !status.success() {
+            bail!("tmux refused to create the window ({status})");
+        }
+        Ok(SpawnOutcome::Detached)
+    }
+}
+
 /// Launches the child in a new terminal-emulator window and returns at once,
 /// leaving the parent REPL usable. The window's shell is a clean interactive
 /// zsh (completions, prompt, plugins all behave as in a normal terminal).

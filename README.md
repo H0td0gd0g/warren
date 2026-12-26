@@ -19,8 +19,11 @@ sudo apt install fzf xclip    # 依存: fzf(選択), xclip(クリップボード
 
 - `warren` … 親 REPL を起動。プロンプトに現在地を表示:`warren <project>/<host> as <user> >`
   Tab 補完(動詞→名詞→既存のプロジェクト/ホスト/アカウント/変数名)と履歴・行編集あり。
-- `create child` … 別ウィンドウの子ターミナルを開く(親の設定を環境変数で継承。親側の
-  変更は起動中の子にも次プロンプトで反映。削除した変数は unset)。
+- `create child` … 子ターミナルを開く。環境に応じて自動で開き先を選ぶ:
+  **tmux 内なら新しい tmux ウィンドウ**(`WARREN_TMUX=pane` でペイン分割)、GUI があれば
+  別ウィンドウ(`x-terminal-emulator` 既定、`WARREN_TERMINAL` で変更)、どちらも無ければ
+  現在のターミナル。親の設定を環境変数で継承し、親側の変更は起動中の子にも次プロンプトで
+  反映(削除した変数は unset)。
 - `warren <cmd> …` … 子や通常シェルからも同じ設定を操作できる。
 - REPL 内で `help`、`exit` で終了。
 

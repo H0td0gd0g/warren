@@ -4,7 +4,9 @@ use crate::cli::{AddCmd, Cmd, CreateCmd, KindArg, ListCmd, RemoveCmd, Scope, Use
 use crate::config::{self, Lock};
 use crate::model::*;
 use crate::server::{self, ServerRegistry};
-use crate::spawn::{ChildSpawner, CurrentTerminalSpawner, SpawnCtx, SpawnOutcome, TerminalWindowSpawner};
+use crate::spawn::{
+    ChildSpawner, CurrentTerminalSpawner, SpawnCtx, SpawnOutcome, TerminalWindowSpawner, TmuxSpawner,
+};
 use crate::{envgen, export, paths, secret, zdotdir};
 use anyhow::{bail, Context, Result};
 use std::io::Write;
@@ -764,22 +766,28 @@ impl App {
         zdotdir::ensure()?;
         let ctx = SpawnCtx { name: child_name.clone(), project: project.clone(), env_file };
 
-        match TerminalWindowSpawner::detect() {
-            Some(spawner) => {
-                println!(
-                    "opening child '{child_name}' (project '{project}') in a new {} window [{}]",
-                    spawner.emulator(),
-                    spawner.kind()
-                );
-                spawner.spawn(&ctx)?;
+        // Prefer tmux when inside it, then a new terminal window, then this
+        // terminal (e.g. plain SSH with no X).
+        let (spawner, place): (Box<dyn ChildSpawner>, String) =
+            if let Some(sp) = TmuxSpawner::detect() {
+                (Box::new(sp), "a new tmux window".to_string())
+            } else if let Some(sp) = TerminalWindowSpawner::detect() {
+                let place = format!("a new {} window", sp.emulator());
+                (Box::new(sp), place)
+            } else {
+                (Box::new(CurrentTerminalSpawner), "this terminal".to_string())
+            };
+
+        println!(
+            "opening child '{child_name}' (project '{project}') in {place} [{}]",
+            spawner.kind()
+        );
+        match spawner.spawn(&ctx)? {
+            SpawnOutcome::Detached => {
                 println!("the child is now its own terminal; this warren REPL stays usable");
             }
-            None => {
-                let spawner = CurrentTerminalSpawner;
-                println!("no emulator/display; running child '{child_name}' here [{}] (exit to return)", spawner.kind());
-                if let SpawnOutcome::Returned(status) = spawner.spawn(&ctx)? {
-                    println!("returned to warren (child '{child_name}' exited: {status})");
-                }
+            SpawnOutcome::Returned(status) => {
+                println!("returned to warren (child '{child_name}' exited: {status})");
             }
         }
         Ok(())
