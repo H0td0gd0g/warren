@@ -36,6 +36,13 @@ pub fn zdotdir() -> Result<PathBuf> {
     Ok(home()?.join("zdotdir"))
 }
 
+/// Stable pointer to the current project's snapshot. The `warren hook zsh`
+/// shell hook watches this path, so any shell (a plain tmux pane included)
+/// live-reflects whichever project is current.
+pub fn current_env_file() -> Result<PathBuf> {
+    Ok(run_dir()?.join("current.env.zsh"))
+}
+
 /// Per-project snapshot path. The project name is sanitised so it is always a
 /// single safe path component.
 pub fn project_env_file(project: &str) -> Result<PathBuf> {

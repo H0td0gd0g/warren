@@ -141,6 +141,7 @@ pub fn regenerate(state: &mut State, project: &str) -> Result<()> {
     let path = paths::project_env_file(project)?;
     config::atomic_write(&path, text.as_bytes())
         .with_context(|| format!("writing snapshot for {project}"))?;
+    update_current_link(state)?;
     Ok(())
 }
 
@@ -149,6 +150,27 @@ pub fn regenerate_all(state: &mut State) -> Result<()> {
     let names: Vec<String> = state.projects.keys().cloned().collect();
     for p in names {
         regenerate(state, &p)?;
+    }
+    update_current_link(state)?;
+    Ok(())
+}
+
+/// Point `current.env.zsh` at the current project's snapshot (a relative
+/// symlink inside the run dir), so the `warren hook zsh` hook in any shell
+/// tracks the active project. Removed when there is no current project.
+pub fn update_current_link(state: &State) -> Result<()> {
+    let link = paths::current_env_file()?;
+    let _ = std::fs::remove_file(&link);
+    if let Some(cur) = &state.current_project {
+        if state.projects.contains_key(cur) {
+            let target = paths::project_env_file(cur)?;
+            if let Some(fname) = target.file_name() {
+                if target.exists() {
+                    std::os::unix::fs::symlink(fname, &link)
+                        .context("linking current.env.zsh")?;
+                }
+            }
+        }
     }
     Ok(())
 }

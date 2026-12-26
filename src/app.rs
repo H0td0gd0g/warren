@@ -40,6 +40,7 @@ impl App {
             Cmd::Export { path } => self.export(path.as_deref()),
             Cmd::Import { path } => self.import(&path),
             Cmd::Shellenv { project } => self.shellenv(project.as_deref()),
+            Cmd::Hook { shell } => self.hook(&shell),
         }
     }
 
@@ -58,6 +59,46 @@ impl App {
         for (k, v) in &envgen::compute_desired(&s, &proj) {
             println!("export {}={}", k, crate::quote::sq(v));
         }
+        Ok(())
+    }
+
+    /// Print a zsh hook (for `eval "$(warren hook zsh)"` in ~/.zshrc) that
+    /// re-sources the current project's snapshot at every prompt, so any shell
+    /// -- a plain tmux pane included -- live-reflects whichever project is
+    /// current. Skips warren's own child shells, which reflect their own project.
+    fn hook(&mut self, shell: &str) -> Result<()> {
+        if shell != "zsh" {
+            bail!("only `zsh` is supported (got '{shell}')");
+        }
+        // Make sure the pointer exists so the first shell has something to read.
+        let s = config::load_state()?;
+        envgen::update_current_link(&s)?;
+        let cur = paths::current_env_file()?;
+        let path = cur.to_string_lossy();
+        print!(
+            r#"# warren shell hook -- live-reflect the current project's env.
+# Add to ~/.zshrc:  eval "$(warren hook zsh)"
+if [[ -z ${{WARREN_ENV_FILE:-}} && -z ${{__warren_hook_loaded:-}} ]]; then
+  __warren_hook_loaded=1
+  __warren_cur_env={path}
+  typeset -g __warren_cur_mtime=""
+  __warren_cur_reload() {{
+    [[ -r $__warren_cur_env ]] || return 0
+    zmodload -F zsh/stat b:zstat 2>/dev/null
+    local -a st
+    zstat -A st +mtime -- $__warren_cur_env 2>/dev/null || return 0
+    if [[ $st[1] != $__warren_cur_mtime ]]; then
+      source $__warren_cur_env
+      __warren_cur_mtime=$st[1]
+    fi
+  }}
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd __warren_cur_reload
+  __warren_cur_reload
+fi
+"#,
+            path = crate::quote::sq(&path)
+        );
         Ok(())
     }
 

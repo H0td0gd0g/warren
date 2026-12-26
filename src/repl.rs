@@ -17,7 +17,7 @@ use rustyline::{Config, CompletionType, Context, Editor, Helper};
 
 const VERBS: &[&str] = &[
     "create", "use", "list", "remove", "add", "set", "unset", "show", "search", "export", "import",
-    "shellenv", "help", "exit", "quit",
+    "shellenv", "hook", "help", "exit", "quit",
 ];
 /// Common option names offered when completing a `set`/`unset` key.
 const KNOWN_KEYS: &[&str] = &["RHOST", "RHOSTS", "RPORT", "DOMAIN", "DC", "LHOST", "RUSER", "realm"];
@@ -257,7 +257,8 @@ fn print_help() {
 
  projects : create project <n>   use project <n>   list projects   remove project <n>
             export [path]         import <path>
-            shellenv [project]    # eval "$(warren shellenv)" to load env in any shell/tmux
+            shellenv [project]    # eval "$(warren shellenv)" : load env once in any shell/tmux
+            hook [zsh]            # eval "$(warren hook zsh)" in ~/.zshrc : live env in every shell
  hosts    : create host <n>      use host <n>      list hosts      remove host <n>
  options  : set [global|project] <KEY> [= value]     unset [global|project] <KEY>     show
             (set with no scope targets the current host; DOMAIN -> realm auto; LHOST defaults to tun0)

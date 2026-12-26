@@ -63,7 +63,8 @@ warren lab/dc01 as svc_sql > export lab.json       # 秘密値は含めない
 ```
 projects : create project <n>   use project <n>   list projects   remove project <n>
            export [path]        import <path>                 # 現在のプロジェクト ⇔ JSON
-           shellenv [project]                                 # eval 用の export 行を出力
+           shellenv [project]                                 # eval 用の export 行を出力(1回)
+           hook [zsh]                                         # 全シェル常時ライブ反映のフック
 hosts    : create host <n>      use host <n>      list hosts    remove host <n>
 options  : set [global|project] <KEY> [= value]   unset [global|project] <KEY>   show
 accounts : create account <n>   add password|hash <acct> [v]   add ticket <acct> <ccache>
@@ -88,14 +89,23 @@ tmux サーバで開いた生のシェルには warren の環境が入りませ�
 
 - tmux 内で warren を起動し `create child` する → 新しい tmux ウィンドウにランチャー経由で
   env を注入するので、サーバの新旧に関係なく確実に反映されます(推奨)。
-- 既に開いている任意のシェル(別の tmux ペインなど)に流し込みたいときは:
+- 既に開いているシェルに **1回だけ**流し込みたいとき:
 
   ```bash
   eval "$(warren shellenv)"          # 現在のプロジェクトの env をその場に読み込む
   eval "$(warren shellenv Puppet)"   # プロジェクト名を指定も可
   ```
 
-  (スナップショット時点の値。再実行で最新化。ライブ反映は warren の子シェルのみ)
+- **全シェルで常時ライブ反映**したいとき(tmux ペイン含む)。`~/.zshrc` に1行:
+
+  ```bash
+  eval "$(warren hook zsh)"
+  ```
+
+  これで、どのシェルでも現在プロジェクトの env が毎プロンプトで反映されます
+  (`use project` / `set` した変更も次プロンプトで追従)。warren の子シェルでは
+  二重適用を避けるため自動で無効化されます。`~/.zshrc` は warren が勝手に書き換え
+  ないので、この1行は自分で追記してください。
 
 ## JSON エクスポート/インポート
 

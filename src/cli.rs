@@ -63,6 +63,14 @@ pub enum Cmd {
     /// Print `export` lines for a project's env, for any shell:
     /// `eval "$(warren shellenv)"` (defaults to the current project)
     Shellenv { project: Option<String> },
+
+    /// Print a shell hook that live-reflects the current project's env in any
+    /// shell (tmux panes included). Add to ~/.zshrc: `eval "$(warren hook zsh)"`
+    Hook {
+        /// Shell to emit the hook for (only `zsh` is supported)
+        #[arg(default_value = "zsh")]
+        shell: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
