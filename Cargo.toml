@@ -19,6 +19,7 @@ shlex = "2"
 tempfile = "3"
 libc = "0.2"
 nix = { version = "0.31", features = ["term"] }
+rustyline = "15"
 
 [dev-dependencies]
 tempfile = "3"
